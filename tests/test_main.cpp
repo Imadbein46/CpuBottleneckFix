@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "../src/bottleneck.h"
+#include "../src/fix_components.h"
 #include "../src/frame_clock.h"
 #include "../src/hotkey.h"
 #include "../src/power_guids.h"
@@ -302,6 +303,30 @@ static void TestPowerGuids() {
     CHECK(GuidText(kGuidPerfBoostMode) == "be337238-0d82-4146-a960-4f3749d470c7");
 }
 
+static AbResult FakeResult(AbVerdict v) { AbResult r; r.verdict = v; r.hasInterval = true; return r; }
+
+static void TestRecommendations() {
+    CHECK(AllComponents().size() == 7);
+    uint32_t all = 0;
+    for (uint32_t c : AllComponents()) { all |= c; CHECK((c & (c - 1)) == 0); CHECK(std::string(ComponentName(c)) != "?" && std::string(ComponentIniKey(c)) != "?"); }
+    CHECK(all == kCompAll);                                    // the parts are distinct single bits and add up to "all"
+    // nothing helped: the whole fix is recommended off, whatever else was measured
+    std::vector<SweepRow> none = {{kCompTimer, FakeResult(AbVerdict::Hurts)}, {kCompMmcss, FakeResult(AbVerdict::NoEffect)}, {kCompPower, FakeResult(AbVerdict::Inconclusive)}};
+    std::vector<std::string> r = RecommendedSettings(none);
+    CHECK(r.size() >= 2 && r[0] == "[CpuFix]" && r[1] == "Enabled=0");
+    // one part helped: fix on, that part kept, every other part switched off with its own off value
+    std::vector<SweepRow> some = {{kCompTimer, FakeResult(AbVerdict::Hurts)}, {kCompThreadPriority, FakeResult(AbVerdict::Helps)}, {kCompProcessPriority, FakeResult(AbVerdict::NoEffect)}};
+    r = RecommendedSettings(some);
+    CHECK(r[1] == "Enabled=1");
+    auto has = [&r](const std::string& prefix) { for (const auto& l : r) if (l.rfind(prefix, 0) == 0) return true; return false; };
+    CHECK(has("TimerResolution=0"));
+    CHECK(has("ProcessPriority=Unchanged"));
+    CHECK(!has("HotThreadPriority="));                          // the helpful part is not switched off
+    CHECK(has("; HotThreadPriority: kept"));
+    // empty sweep: nothing measured, nothing recommended on
+    CHECK(RecommendedSettings({})[1] == "Enabled=0");
+}
+
 static void TestBottleneck() {
     FrameStats s;
     CHECK(ClassifyBottleneck(s, true, 1.0) == Bound::Unknown);
@@ -327,6 +352,7 @@ int main() {
     TestTunerPolicy();
     TestAffinityPolicy();
     TestPowerGuids();
+    TestRecommendations();
     TestBottleneck();
     std::printf("%d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;

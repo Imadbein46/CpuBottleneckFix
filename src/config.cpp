@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <string>
 
 #include "log.h"
@@ -56,6 +57,8 @@ void LoadConfig(const wchar_t* ini, Config& cfg) {
     ParseHotkey("CTRL+F9", cfg.keyOverlay);
     ParseHotkey("CTRL+F10", cfg.keyCpuFix);
     ParseHotkey("CTRL+F11", cfg.keySync);
+    ParseHotkey("CTRL+F12", cfg.keyAutoTest);
+    ParseHotkey("CTRL+SHIFT+F12", cfg.keyAutoSweep);
 
     cfg.enabled = ReadBool(ini, L"General", L"Enabled", cfg.enabled);
     cfg.log = ReadBool(ini, L"General", L"Log", cfg.log);
@@ -63,6 +66,8 @@ void LoadConfig(const wchar_t* ini, Config& cfg) {
     ReadHotkey(ini, L"ToggleOverlay", "CTRL+F9", cfg.keyOverlay, "ToggleOverlay");
     ReadHotkey(ini, L"ToggleCpuFix", "CTRL+F10", cfg.keyCpuFix, "ToggleCpuFix");
     ReadHotkey(ini, L"ToggleSync", "CTRL+F11", cfg.keySync, "ToggleSync");
+    ReadHotkey(ini, L"ToggleAutoTest", "CTRL+F12", cfg.keyAutoTest, "ToggleAutoTest");
+    ReadHotkey(ini, L"ToggleAutoSweep", "CTRL+SHIFT+F12", cfg.keyAutoSweep, "ToggleAutoSweep");
 
     OverlayConfig& o = cfg.overlay;
     o.showAtStart = ReadBool(ini, L"Overlay", L"Show", o.showAtStart);
@@ -89,6 +94,18 @@ void LoadConfig(const wchar_t* ini, Config& cfg) {
     cfg.sync.enabledAtStart = ReadBool(ini, L"Sync", L"Enabled", cfg.sync.enabledAtStart);
     cfg.sync.maxFrameLatency = ReadInt(ini, L"Sync", L"MaxFrameLatency", cfg.sync.maxFrameLatency, 1, 8);
 
+    cfg.autoTest.blocks = ReadInt(ini, L"AutoTest", L"Blocks", cfg.autoTest.blocks, 8, 24);
+    cfg.autoTest.blockSeconds = ReadInt(ini, L"AutoTest", L"BlockSeconds", cfg.autoTest.blockSeconds, 6, 60);
+    cfg.autoTest.warmupSeconds = ReadInt(ini, L"AutoTest", L"WarmupSeconds", cfg.autoTest.warmupSeconds, 0, 30);
+    {
+        const std::string v = ReadString(ini, L"AutoTest", L"MinEffectPercent", L"1.0");
+        char* end = nullptr;
+        const double d = std::strtod(v.c_str(), &end);
+        if (end != v.c_str() && d >= 0.0 && d <= 10.0) cfg.autoTest.minEffectPercent = d;
+    }
+
+    cfg.diagnostics.measureMemoryLatency = ReadBool(ini, L"Diagnostics", L"MeasureMemoryLatency", cfg.diagnostics.measureMemoryLatency);
+
     CpuFixConfig& c = cfg.cpu;
     c.enabledAtStart = ReadBool(ini, L"CpuFix", L"Enabled", c.enabledAtStart);
     c.timerResolution = ReadBool(ini, L"CpuFix", L"TimerResolution", c.timerResolution);
@@ -102,6 +119,7 @@ void LoadConfig(const wchar_t* ini, Config& cfg) {
         else if (p == "high") c.processPriority = ProcessPriority::High;
     }
     c.threadTuning = ReadBool(ini, L"CpuFix", L"ThreadTuning", c.threadTuning);
+    c.threadPlacement = ReadBool(ini, L"CpuFix", L"ThreadPlacement", c.threadPlacement);
     c.workerThreads = ReadInt(ini, L"CpuFix", L"TuneWorkerThreads", c.workerThreads, 0, 6);
     {
         const std::string p = Lower(ReadString(ini, L"CpuFix", L"HotThreadPriority", L"AboveNormal"));

@@ -208,7 +208,7 @@ void CpuTuner::FreeSlot(int slot) {
 
 void CpuTuner::ApplyProcessSettings() {
     // 1) timer resolution
-    if (cfg_.timerResolution && api_.NtQueryTimerResolution && api_.NtSetTimerResolution) {
+    if (Use(kCompTimer) && cfg_.timerResolution && api_.NtQueryTimerResolution && api_.NtSetTimerResolution) {
         ULONG coarsest = 0, finest = 0, current = 0;  // units of 100 ns; "finest" is the smallest number
         if (api_.NtQueryTimerResolution(&coarsest, &finest, &current) >= 0 && finest > 0) {
             ULONG want = static_cast<ULONG>(cfg_.timerResolutionUs) * 10;
@@ -226,7 +226,7 @@ void CpuTuner::ApplyProcessSettings() {
     }
 
     // 2) power throttling (EcoQoS) off + do not ignore our timer request when the window is not in focus
-    if (cfg_.disablePowerThrottling && api_.SetProcessInformation) {
+    if (Use(kCompPower) && cfg_.disablePowerThrottling && api_.SetProcessInformation) {
         // remember what the game (or the system) had set, so that switching the fix off puts exactly that back
         haveOrigThrottle_ = false;
         if (api_.GetProcessInformation) {
@@ -252,7 +252,7 @@ void CpuTuner::ApplyProcessSettings() {
 
     // 3) let the process use every logical CPU. A launcher, a shortcut or a tool may have restricted it (for
     //    example to 7 of 8 CPUs). Only ever widens, and only when the current mask is a subset of the system's.
-    if (cfg_.useAllCpus && singleGroup_) {
+    if (Use(kCompAffinity) && cfg_.useAllCpus && singleGroup_) {
         DWORD_PTR pm = 0, sm = 0;
         if (GetProcessAffinityMask(GetCurrentProcess(), &pm, &sm) && ShouldWidenAffinity(pm, sm)) {
             if (SetProcessAffinityMask(GetCurrentProcess(), sm)) {
@@ -268,7 +268,7 @@ void CpuTuner::ApplyProcessSettings() {
     }
 
     // 4) priority class: only ever raised
-    if (cfg_.processPriority != ProcessPriority::Unchanged) {
+    if (Use(kCompProcessPriority) && cfg_.processPriority != ProcessPriority::Unchanged) {
         DWORD target = NORMAL_PRIORITY_CLASS;
         switch (cfg_.processPriority) {
             case ProcessPriority::AboveNormal: target = ABOVE_NORMAL_PRIORITY_CLASS; break;
@@ -413,14 +413,14 @@ void CpuTuner::TuneThread(DWORD tid, ThreadState& s, bool critical) {
             case ThreadPriority::Highest: target = THREAD_PRIORITY_HIGHEST; want = true; break;
             default: break;
         }
-        if (critical && want && cur == THREAD_PRIORITY_NORMAL && SetThreadPriority(s.handle, target)) {
+        if (critical && want && Use(kCompThreadPriority) && cur == THREAD_PRIORITY_NORMAL && SetThreadPriority(s.handle, target)) {
             s.prioChanged = true;
             s.ourPriority = target;
         }
     }
 
     // Ideal processor is only a scheduling hint: Windows may still move the thread when the core is busy.
-    s.slot = AllocSlot();
+    s.slot = Use(kCompThreadPlacement) && cfg_.threadPlacement ? AllocSlot() : -1;
     if (s.slot >= 0) {
         PROCESSOR_NUMBER orig{};
         if (api_.GetThreadIdealProcessorEx(s.handle, &orig)) {
@@ -504,7 +504,7 @@ void CpuTuner::Tick(DWORD renderTid, DWORD selfTid, bool wantMetrics) {
 }
 
 void CpuTuner::TuneCriticalOnly(DWORD renderTid, DWORD selfTid) {
-    if (!cfg_.threadTuning) return;
+    if (!ThreadTuningActive()) return;
     auto ensure = [&](DWORD tid) {
         if (tid == 0 || tid == selfTid) return;
         auto it = threads_.find(tid);
@@ -616,7 +616,7 @@ void CpuTuner::Sample(uint64_t now, DWORD renderTid, DWORD selfTid) {
                     ++widened;
                 } else if (ShouldWidenAffinity(ga.Mask, procMaskNow)) {
                     ++restricted;
-                    if (cfg_.widenThreadAffinity && enabled_.load(std::memory_order_relaxed)) {
+                    if (cfg_.widenThreadAffinity && Use(kCompAffinity) && enabled_.load(std::memory_order_relaxed)) {
                         const DWORD_PTR prev = SetThreadAffinityMask(st.handle, procMaskNow);
                         if (prev != 0) {
                             // Only remember the FIRST original mask. If the thread is seen here again (the game, or
@@ -700,7 +700,7 @@ void CpuTuner::Sample(uint64_t now, DWORD renderTid, DWORD selfTid) {
         for (const auto& kv : threads_) tuned += kv.second.tuned ? 1 : 0;
         metrics_.tunedThreads = tuned;
     };
-    if (!enabled_.load(std::memory_order_relaxed) || !cfg_.threadTuning || samples_ < 2) {
+    if (!enabled_.load(std::memory_order_relaxed) || !ThreadTuningActive() || samples_ < 2) {
         countTuned();
         return;
     }

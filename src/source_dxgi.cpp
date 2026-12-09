@@ -15,8 +15,10 @@ namespace {
 using PresentFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
 using Present1Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
 
-void* g_present = nullptr;
+void* g_present = nullptr;       // MinHook trampoline: calls the ORIGINAL function (not an address inside any module)
 void* g_present1 = nullptr;
+void* g_presentTarget = nullptr;  // the function that was hooked (its real address, inside a module)
+void* g_present1Target = nullptr;
 
 // ---- how the CPU is synchronised with the GPU: what Present asks for, what the swap chain is, and an optional
 // ---- cap on the number of frames the CPU may queue ahead (IDXGIDevice1::SetMaximumFrameLatency)
@@ -107,12 +109,12 @@ void LogFirstCalls(IDXGISwapChain* self, const char* which, void* hookedTarget) 
     if (g_callsLogged.fetch_add(1, std::memory_order_relaxed) >= 3) return;
     void* slot = Method(self, 8);
     if (slot == hookedTarget) {
-        log::Write("DXGI %s called: swap chain %p, thread %lu, its Present code (%s) is the code that was hooked", which, static_cast<void*>(self),
-                   static_cast<unsigned long>(GetCurrentThreadId()), ModuleOf(slot).c_str());
+        log::Write("DXGI %s called: swap chain %p, thread %lu, its Present code is the hooked code (in %s, %s)", which, static_cast<void*>(self),
+                   static_cast<unsigned long>(GetCurrentThreadId()), ModuleOf(slot).c_str(), ModuleKind(slot).c_str());
     } else {
         // not an error: another tool's function sits in the swap chain's vtable and calls through to the hooked code
-        log::Write("DXGI %s called: swap chain %p, thread %lu, its Present entry is in %s (%s) and calls on into the hooked code in %s", which, static_cast<void*>(self),
-                   static_cast<unsigned long>(GetCurrentThreadId()), ModuleOf(slot).c_str(), ModuleKind(slot).c_str(), ModuleOf(hookedTarget).c_str());
+        log::Write("DXGI %s called: swap chain %p, thread %lu, its Present entry is in %s (%s) and calls on into the hooked code in %s (%s)", which, static_cast<void*>(self),
+                   static_cast<unsigned long>(GetCurrentThreadId()), ModuleOf(slot).c_str(), ModuleKind(slot).c_str(), ModuleOf(hookedTarget).c_str(), ModuleKind(hookedTarget).c_str());
     }
 }
 
@@ -225,7 +227,7 @@ void PollDiscovery() {
 
 HRESULT STDMETHODCALLTYPE Present(IDXGISwapChain* self, UINT sync, UINT flags) {
     if (flags & DXGI_PRESENT_TEST) return reinterpret_cast<PresentFn>(g_present)(self, sync, flags);  // shows nothing
-    LogFirstCalls(self, "Present", g_present);
+    LogFirstCalls(self, "Present", g_presentTarget);
     SyncHook(self, sync, flags);
     PresentScope scope(reinterpret_cast<uintptr_t>(self), "DXGI (D3D10/11/12)");
     return reinterpret_cast<PresentFn>(g_present)(self, sync, flags);
@@ -233,7 +235,7 @@ HRESULT STDMETHODCALLTYPE Present(IDXGISwapChain* self, UINT sync, UINT flags) {
 
 HRESULT STDMETHODCALLTYPE Present1(IDXGISwapChain1* self, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* params) {
     if (flags & DXGI_PRESENT_TEST) return reinterpret_cast<Present1Fn>(g_present1)(self, sync, flags, params);
-    LogFirstCalls(self, "Present1", g_present1);
+    LogFirstCalls(self, "Present1", g_present1Target);
     SyncHook(self, sync, flags);
     PresentScope scope(reinterpret_cast<uintptr_t>(self), "DXGI (D3D10/11/12)");
     return reinterpret_cast<Present1Fn>(g_present1)(self, sync, flags, params);
@@ -275,10 +277,12 @@ bool Attach() {
 
     bool any = false;
     if (chain) {
+        g_presentTarget = Method(chain, 8);
         any |= InstallHook(Method(chain, 8), reinterpret_cast<void*>(&Present), &g_present, "IDXGISwapChain::Present");
         MarkKnown(Method(chain, 8));
         IDXGISwapChain1* chain1 = nullptr;
         if (SUCCEEDED(chain->QueryInterface(IID_PPV_ARGS(&chain1))) && chain1) {
+            g_present1Target = Method(chain1, 22);
             any |= InstallHook(Method(chain1, 22), reinterpret_cast<void*>(&Present1), &g_present1, "IDXGISwapChain1::Present1");
             MarkKnown(Method(chain1, 22));
             chain1->Release();

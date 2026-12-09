@@ -1,4 +1,4 @@
-# CpuBottleneckFix
+# CpuBottleneckFix.asi
 
 An ASI plugin for [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader) that
 
@@ -25,6 +25,7 @@ Hotkeys (work only while the game window has the focus; change them in the ini):
 | `Ctrl+F9` | overlay on / off |
 | `Ctrl+F10` | CPU fix on / off (a short message confirms it, even when the overlay is hidden) |
 | `Ctrl+F11` | frame-latency control on / off (Direct3D 11 games, see *Syncing the CPU with the GPU*) |
+| `Ctrl+F12` | start / cancel the in-game A/B test of the CPU fix (see *Is the fix doing anything?*) |
 
 Uninstall: delete the `.asi` and `.ini`.
 
@@ -63,17 +64,36 @@ While it is ON the plugin, all of it reversible (toggle OFF restores the origina
 6. registers the presenting thread with the Windows multimedia scheduler ("Games" task).
 
 **Measured results (real runs, CPU fix switched on and off in the same scene):** Assassin's Creed IV
-85.4 fps on vs 84.3 fps off (+1.3 %, spread of +-7 to +-19 fps); Cyberpunk 2077 111.6 fps on vs 114.0 fps off
-(-2 %, spread +-2 fps). That is no measurable effect, so the CPU fix is **off by default** (`Enabled=0` in
-`[CpuFix]`; switch it on with `Ctrl+F10` and compare on your own system).
+85.4 fps on vs 84.3 fps off (+1.3 %, spread of +-7 to +-19 fps): no measurable effect. Cyberpunk 2077 111.6 fps on
+vs 114.0 fps off: analysed with the regression described below, the fix **raised** frame time by 2.2 % (95 %
+confidence interval +0.7 % to +3.8 %). That comparison came from 16 uncontrolled 5-second samples, so treat it as
+an indication that the fix slightly hurts there, not as proof; the in-game A/B test exists to settle that
+properly. In neither game did the fix help, so the CPU fix is **off by default** (`Enabled=0` in `[CpuFix]`).
 
 **Honest expectations:** this improves *scheduling*. It cannot make a game's own code faster, so if a game is
 bound by its own single-threaded logic the gain is small. Gains are largest on systems with background load,
 power-saving settings or hybrid cores, and sometimes there is no visible change. Use the hotkey and the overlay
 to compare ON and OFF on your system.
 
-## What changed in 1.1 - 1.6 (driven by real-world logs)
+## What changed in 1.1 - 1.9 (driven by real-world logs)
 
+* **1.9** Cache and memory report in the log, and an optional memory-latency measurement (see *Cache and memory*).
+  Requested as "3D V-Cache on any Intel CPU" plus `UnifiedMemory` / `UnifiedMemoryLatency` options; none of that can
+  be done in software, so the plugin reports and measures the real thing instead of adding settings that do nothing.
+* **1.8** The A/B sweep (`Ctrl+Shift+F12`) and per-block logging. The first live A/B log (Cyberpunk: fix
+  **hurts** by 3.3 %) raised the question *which part* costs frames, and it also exposed two mistakes of mine:
+  the log line `A/B test started (it was ON)` printed the state after the first block had already switched the
+  fix on (the fix was off), and the swap-chain diagnostic compared the vtable entry against MinHook's trampoline
+  instead of the hooked function's real address, so it could never report "same" and showed `?` for the module.
+  Both are fixed. The earlier "DIFFERENT from hooked code" wording was partly an artifact of that second bug; the
+  separate `note: ... is provided by <module> (game folder), not by Windows` lines never used it and stand.
+  The orchestration of the test now lives in a header-only controller tested against a fake game
+  (`tests/test_controller.cpp`): parts change only while the fix is off, and every exit restores the fix.
+* **1.7** The in-game A/B test (`Ctrl+F12`): balanced ON/OFF blocks, a drift-corrected regression and a 95 %
+  confidence interval, with the fix left ON, switched OFF or restored according to the result. Checked against
+  numpy/scipy to 1e-9, calibrated by simulation (error rates above), and sanity-checked on your real logs, which
+  also exposed and fixed a flaw: frame-capped blocks must be excluded from the fit, not merely refused when
+  they are the majority (before the fix a mixed capped / CPU-bound AC4 session was reported as "helps -19 %").
 * **1.6.2** A manual + clang-tidy/Clang-Static-Analyzer bug hunt (see `BUGHUNT.md`) found and fixed a real bug:
   with `WidenThreadAffinity=1`, a thread re-narrowed after being widened could have its saved original affinity
   mask silently overwritten, so the CPU fix would restore the wrong mask on shutdown. Not triggered by default
@@ -134,6 +154,84 @@ See `CPU-BOTTLENECK-GUIDE.md` for how to read these lines and what to do about t
   the Ultimate ASI Loader `FrameLimiter` demo). If a game is *already* running in exclusive fullscreen when the
   plugin starts, that can occasionally disturb it; start the plugin with the game, as the loader normally does.
 
+## Cache and memory: what software can and cannot do
+
+**Cannot, and the plugin deliberately has no setting for it:**
+
+* *Add cache.* A bigger L3 or AMD's 3D V-Cache is physical silicon (an extra stacked memory die). No plugin, driver
+  or layer can give an Intel CPU more cache, or "make 3D V-Cache work" on it.
+* *Change memory latency.* It is set by the memory modules, their timings and the CPU's memory controller, i.e. by
+  hardware and BIOS settings.
+* *"Unified memory".* That is a hardware design in which CPU and GPU share one pool of memory (consoles, Apple
+  silicon, AMD APUs). A PC with a separate graphics card has no switch for it. Options with names like
+  `UnifiedMemory` or `UnifiedMemoryLatency` would do nothing, so none exist.
+
+**Can:** show what the machine really has, because a game thread that is 100 % busy is often waiting for memory.
+With `Log=1` the log starts with `system:` lines for
+
+* the CPU caches: `cache: L1 data 32 KB x8 ...; L3 12 MB x1 (8 logical CPUs each)`, plus a note when the CPU has
+  several L3 domains, or domains of different sizes;
+* the installed memory read from the firmware: size, type (DDR4/DDR5), the speed each module is *rated* for and the
+  speed it is *running at*, with a note when it runs below its rating, at a standard JEDEC speed (where an XMP / EXPO
+  profile in the BIOS would raise it), or when modules run at different speeds.
+
+`[Diagnostics] MeasureMemoryLatency=1` (needs `Log=1`, off by default) also **measures** the latency of L1, L2, L3 and RAM
+for about 1-2 seconds at start-up on a separate thread (up to 64-256 MB temporarily, never more than an eighth of
+the free RAM). It walks a randomly shuffled chain of dependent loads, so the CPU cannot hide the delay; the RAM
+figure therefore includes address-translation misses and is the cost of scattered data, not the datasheet number.
+
+How it was checked: the firmware parser is compared field by field against `dmidecode`
+(`tests/check_smbios_vs_dmidecode.py`) and survives 20,000 corrupted tables under the sanitizers; the benchmark
+reproduces the real cache boundaries of the (virtualised) machine it was developed on. It has **not** yet run on
+real Windows hardware: reading the cache records and the firmware table through Windows is the untested part.
+
+## Is the fix doing anything? Test it in game (`Ctrl+F12`)
+
+Whether a scheduling tweak helps depends on the game and even on the scene, so the plugin can measure it instead
+of guessing. Stand in one **steady** scene (no loading, no menus), press `Ctrl+F12`, and keep playing for about
+2.4 minutes. The plugin switches the CPU fix on and off in 12 blocks of 12 seconds in a balanced order
+(ON OFF OFF ON ON OFF OFF ON ...), measures every block's frame time, fits
+`frame time = a + b * time + c * fix` (the middle term absorbs a scene that slowly gets easier or harder) and
+reports `c` with a 95 % confidence interval:
+
+* **helps** (frame time measurably lower): the fix is left ON;
+* **hurts** (measurably higher): the fix is switched OFF;
+* **no measurable effect** (any effect is smaller than 3 %), **inconclusive** (too noisy, too few steady blocks,
+  or the game is held back by a frame cap, vsync or the GPU): the state from before the test is restored.
+
+Blocks with a hitch (a frame over 100 ms), an unstable scene or a frame cap are left out. Press `Ctrl+F12` again
+to cancel; the original state is always restored, also if the game stops presenting frames.
+
+What the test can and cannot do, measured by simulation (`tests/test_ab.cpp`, `tests/ab_calibration.cpp`):
+
+| Situation | Result |
+|---|---|
+| no real effect | wrongly says "helps" or "hurts" in about 5 % of runs (2.5 % each way): a 95 % interval is wrong 1 time in 20 |
+| real 5 % change in frame time | detected in about 99 % of runs, never in the wrong direction |
+| real 2 % change | detected in only about half of the runs: small effects are not reliably found |
+| scene drifting by 4 % during the test | still about 5 % false alarms (linear drift is absorbed) |
+| a quarter of the blocks frame-capped | still about 4 % false alarms (capped blocks are excluded) |
+
+So: a "helps" or "hurts" can be wrong one time in twenty, and "no measurable effect" means "smaller than about
+3 %", not "exactly zero". Run it twice if the answer matters. It cannot create a speed-up; it only tells you, on
+your system and in your scene, whether the fix is worth keeping.
+
+### Which part of the fix is the problem? The sweep (`Ctrl+Shift+F12`)
+
+The fix has seven independent parts: timer resolution, power-throttling opt-out, process priority, all-CPU
+affinity, thread priority, thread core placement and MMCSS. The sweep runs the test above once per part (each part
+on its own against everything off; parts that are switched off in the ini are skipped), about 2.4 minutes each and
+up to 17 minutes in total, in one steady scene. At the end the overlay shows one line per part, for example
+`thread priority: -3.1% (-4.4 to -1.8), helps`, and the log contains a `sweep recommendation:` block: ready-made
+`[CpuFix]` lines in which every part that did not measurably help is switched off, and `Enabled=0` when nothing
+helped. The fix is put back exactly as it was found, also if you cancel (`Ctrl+Shift+F12` again) or the game
+stops presenting frames. Every block's measurement, and the reason for any block that was left out, is written to
+the log (`A/B block 5/12 [timer resolution]: fix ON, 9.12 ms, used`), so the result can be checked by hand.
+
+The same caveats apply per part: about 1 in 20 verdicts on a part with no real effect can be wrong, and seven
+parts mean seven chances, so treat a lone "helps" or "hurts" among otherwise empty results as a hint to repeat the
+test, not as a certainty.
+
 ## Using all CPU cores: what can and cannot be forced
 
 * **Can:** make sure the game is *allowed* to run on every logical CPU, and (opt-in) unpin threads the game pinned.
@@ -164,14 +262,16 @@ do is make the synchronisation **visible** and, for Direct3D 11 games, **tighter
 
 Verified on the build machine: compiles without warnings for x86 and x64 (GCC 13 mingw-w64,
 `-Wall -Wextra -Wshadow -Wformat=2`); `cppcheck` clean; every hooked COM vtable slot checked against the
-headers (`tests/verify_vtable_slots.py`); 212 unit checks (frame timing, hotkeys, classifier, thread-selection
-policy, affinity rules, power-setting GUIDs) pass under AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer; binaries import only
+headers (`tests/verify_vtable_slots.py`); 9,434 unit checks (235 for frame timing, hotkeys, classifier, thread-selection policy,
+affinity rules, power-setting GUIDs and the sweep's recommendations; 444 for the A/B statistics and runner; 241
+for the controller against a fake game; 8,514 for the cache / memory / latency reports, most of them from 20,000
+corrupted firmware tables) pass under AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer; binaries import only
 Windows system DLLs and export exactly `InitializeASI`.
 
 Verified on real hardware (Windows 11 24H2, Intel Core i7-9700K, several logged sessions): the
 plugin loads, installs hooks, counts frames through DXGI, toggles the CPU fix and the overlay, and restores
 settings. **Not verified:** frame counting through Direct3D 8/9, OpenGL and Vulkan; the frame-latency control
-(1.5), the affinity widening and the power-plan reading (1.6): none has run on real hardware yet; the plugin under anti-tamper layers or other injectors.
+(1.5), the affinity widening and the power-plan reading (1.6): none has run on real hardware yet; the A/B sweep (1.8) has not run live (the single A/B test has, once); the plugin under anti-tamper layers or other injectors.
 `tests/wine/harness.cpp` is a small fake game you can build and run to check a system quickly.
 
 ## Other tools in the render path

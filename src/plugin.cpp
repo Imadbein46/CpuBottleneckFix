@@ -16,6 +16,9 @@
 #include <string>
 #include <vector>
 
+#include "ab_controller.h"
+#include "ab_test.h"
+#include "fix_components.h"
 #include "bottleneck.h"
 #include "config.h"
 #include "cpu_tuner.h"
@@ -62,8 +65,8 @@ uint64_t NowMs() { return Qpc() * 1000ull / g_qpcFreq; }
 // Runs on the render thread, once per Present: registers / unregisters the thread with MMCSS to follow the
 // state of the CPU fix. Registration and revert happen on the same thread, as the API requires.
 void UpdateMmcssForThisThread() {
-    if (!g_avSet || !g_avRevert || !g_cfg.cpu.useMmcss || g_tlsMmcss == TLS_OUT_OF_INDEXES) return;
-    const bool want = g_tuner.Enabled();
+    if (!g_avSet || !g_avRevert || g_tlsMmcss == TLS_OUT_OF_INDEXES) return;
+    const bool want = g_tuner.Enabled() && g_tuner.UsesMmcss();   // also false while the A/B sweep tests a different part
     HANDLE cur = TlsGetValue(g_tlsMmcss);
     if (want && cur == nullptr) {
         DWORD index = 0;
@@ -95,7 +98,7 @@ std::wstring Widen(const char* s) {
 
 const COLORREF kWhite = RGB(232, 232, 232), kGreen = RGB(110, 230, 110), kRed = RGB(240, 110, 110), kYellow = RGB(240, 210, 90), kGrey = RGB(150, 150, 150);
 
-std::vector<OverlayLine> BuildLines(bool statsOn, const std::wstring& toast) {
+std::vector<OverlayLine> BuildLines(bool statsOn, const std::wstring& toast, const std::vector<OverlayLine>& abLines) {
     std::vector<OverlayLine> lines;
     const OverlayConfig& o = g_cfg.overlay;
 
@@ -154,6 +157,7 @@ std::vector<OverlayLine> BuildLines(bool statsOn, const std::wstring& toast) {
             lines.push_back({t, on ? kGreen : kRed});
         }
     }
+    lines.insert(lines.end(), abLines.begin(), abLines.end());   // the A/B test status is shown even when the stats are hidden
     if (!toast.empty()) lines.push_back({toast, kYellow});
     return lines;
 }
@@ -205,6 +209,182 @@ bool HotkeyPressed(const Hotkey& hk, bool& wasDown, bool focused) {
     return fire;
 }
 
+// ---------------------------------------------------------------- A/B test of the CPU fix
+
+AbConfig MakeAbConfig() {
+    AbConfig c;
+    c.blocks = g_cfg.autoTest.blocks;
+    c.blockSeconds = g_cfg.autoTest.blockSeconds;
+    c.warmupSeconds = g_cfg.autoTest.warmupSeconds;
+    c.minEffectPercent = g_cfg.autoTest.minEffectPercent;
+    return c;
+}
+
+// One second of the game, as the A/B test needs it.
+SecondSample SampleThisSecond() {
+    const FrameStats fs = g_clock->Snapshot(Qpc());
+    SecondSample s;
+    s.valid = fs.valid && fs.msSinceLastFrame < 1500.0;
+    s.frameMsAvg = fs.frameMsAvg;
+    s.frameMsMax = fs.frameMsMax;
+    s.presentShare = fs.frameMsAvg > 0 ? fs.presentMsAvg / fs.frameMsAvg : 0.0;
+    return s;
+}
+
+const wchar_t* VerdictWord(AbVerdict v) {
+    switch (v) {
+        case AbVerdict::Helps: return L"helps";
+        case AbVerdict::Hurts: return L"HURTS";
+        case AbVerdict::NoEffect: return L"no measurable effect";
+        default: return L"inconclusive";
+    }
+}
+COLORREF VerdictColor(AbVerdict v) { return v == AbVerdict::Helps ? kGreen : (v == AbVerdict::Hurts ? kRed : kYellow); }
+
+// Is this part of the fix switched on in the ini at all? (A part that is configured off has nothing to test.)
+bool ComponentConfigured(uint32_t c) {
+    const CpuFixConfig& f = g_cfg.cpu;
+    switch (c) {
+        case kCompTimer: return f.timerResolution;
+        case kCompPower: return f.disablePowerThrottling;
+        case kCompProcessPriority: return f.processPriority != ProcessPriority::Unchanged;
+        case kCompAffinity: return f.useAllCpus;
+        case kCompThreadPriority: return f.threadTuning && f.threadPriority != ThreadPriority::Unchanged;
+        case kCompThreadPlacement: return f.threadTuning && f.threadPlacement;
+        case kCompMmcss: return f.useMmcss;
+        default: return false;
+    }
+}
+
+// The real-world side of the A/B controller (src/ab_controller.h): the tuner, the clock, the log and the overlay text.
+class PluginAbPort {
+public:
+    bool FixEnabled() { return g_tuner.Enabled(); }
+    void SetFixEnabled(bool on) { g_tuner.SetEnabled(on); }
+    void SetComponents(uint32_t mask) { g_tuner.SetComponents(mask); }
+    SecondSample Sample() { return SampleThisSecond(); }
+
+    void OnBlock(const AbStep& st, uint32_t component, bool sweep, int totalBlocks) {
+        const AbBlock& b = st.completed;
+        const char* what = !b.valid ? b.why : (b.capped ? "excluded: frame-capped" : "used");
+        if (sweep) log::Write("A/B block %d/%d [%s]: fix %s, %.3f ms, %s", st.completedIndex + 1, totalBlocks, ComponentName(component), b.fixOn ? "ON " : "OFF", b.meanFrameMs, what);
+        else log::Write("A/B block %d/%d: fix %s, %.3f ms, %s", st.completedIndex + 1, totalBlocks, b.fixOn ? "ON " : "OFF", b.meanFrameMs, what);
+    }
+
+    void OnSingleFinished(const AbResult& r, bool finalFixOn) {
+        results = SingleResultLines(r);
+        resultsSeconds = 30;
+        log::Write("A/B test finished: %ls, effect %+.2f%% (95%% CI %+.2f to %+.2f), %d valid blocks (%d on / %d off): %s; fix is now %s", VerdictWord(r.verdict), r.effectPercent,
+                   r.ciLowPercent, r.ciHighPercent, r.validBlocks, r.onBlocks, r.offBlocks, r.note, finalFixOn ? "ON" : "OFF");
+    }
+
+    void OnPartFinished(uint32_t component, const AbResult& r) {
+        log::Write("A/B sweep: %s -> %ls, effect %+.2f%% (95%% CI %+.2f to %+.2f), %d valid blocks: %s", ComponentName(component), VerdictWord(r.verdict), r.effectPercent, r.ciLowPercent,
+                   r.ciHighPercent, r.validBlocks, r.note);
+    }
+
+    void OnSweepFinished(const std::vector<SweepRow>& rows, bool restoredFixOn) {
+        results.clear();
+        results.push_back({L"A/B sweep result (frame time with that part ON):", kWhite});
+        for (const SweepRow& r : rows) {
+            const std::wstring name = Widen(ComponentName(r.component));
+            results.push_back({r.result.hasInterval ? Fmt(L"  %ls: %+.1f%% (%+.1f to %+.1f), %ls", name.c_str(), r.result.effectPercent, r.result.ciLowPercent, r.result.ciHighPercent, VerdictWord(r.result.verdict))
+                                                    : Fmt(L"  %ls: %ls", name.c_str(), VerdictWord(r.result.verdict)),
+                               VerdictColor(r.result.verdict)});
+        }
+        results.push_back({L"Recommended ini settings are in the log (sweep recommendation)", kGrey});
+        resultsSeconds = 90;
+        for (const std::string& line : RecommendedSettings(rows)) log::Write("sweep recommendation: %s", line.c_str());
+        log::Write("A/B sweep finished, the fix is back to %s", restoredFixOn ? "ON" : "OFF");
+    }
+
+    void OnCancelled(const char* reason, bool sweep, bool restoredFixOn) {
+        log::Write("A/B %s cancelled (%s); the fix is back to %s", sweep ? "sweep" : "test", reason, restoredFixOn ? "ON" : "OFF");
+        results = {{Fmt(L"A/B %ls cancelled: %ls", sweep ? L"sweep" : L"test", Widen(reason).c_str()), kYellow}};
+        resultsSeconds = 8;
+    }
+
+    std::vector<OverlayLine> results;   // what to show after a test ended
+    int resultsSeconds = 0;             // for how long (set when the results arrive)
+
+private:
+    static std::vector<OverlayLine> SingleResultLines(const AbResult& r) {
+        std::vector<OverlayLine> v;
+        if (r.hasInterval) v.push_back({Fmt(L"A/B test: fix ON = %+.1f%% frame time (95%% CI %+.1f to %+.1f)", r.effectPercent, r.ciLowPercent, r.ciHighPercent), kWhite});
+        switch (r.verdict) {
+            case AbVerdict::Helps: v.push_back({L"A/B result: the fix helps - left ON", kGreen}); break;
+            case AbVerdict::Hurts: v.push_back({L"A/B result: the fix hurts - switched OFF", kRed}); break;
+            case AbVerdict::NoEffect: v.push_back({L"A/B result: no measurable effect - state restored", kYellow}); break;
+            default: v.push_back({L"A/B result: inconclusive - state restored", kYellow}); break;
+        }
+        v.push_back({Widen(r.note), kGrey});
+        return v;
+    }
+};
+
+// Starts the controller and owns what the overlay shows while a test runs and after it ended.
+class AbUi {
+public:
+    AbUi() : ctl_(port_, MakeAbConfig()) {}
+    bool running() const { return ctl_.running(); }
+
+    void StartSingle(uint64_t nowMs) {
+        Begin(nowMs);
+        log::Write("A/B test started: whole CPU fix, %d blocks of %d s (it was %s)", MakeAbConfig().blocks, MakeAbConfig().blockSeconds, g_tuner.Enabled() ? "ON" : "OFF");
+        ctl_.StartSingle();
+    }
+    void StartSweep(uint64_t nowMs) {
+        Begin(nowMs);
+        std::vector<uint32_t> parts;
+        for (uint32_t c : AllComponents()) if (ComponentConfigured(c)) parts.push_back(c);
+        if (parts.empty()) {
+            port_.results = {{L"A/B sweep: every part of the fix is switched off in the ini", kYellow}};
+            port_.resultsSeconds = 8;
+            shownAt_ = nowMs;
+            return;
+        }
+        const AbConfig c = MakeAbConfig();
+        log::Write("A/B sweep started: %d parts, about %d s each, roughly %d minutes in total (the fix was %s)", static_cast<int>(parts.size()), c.blocks * c.blockSeconds,
+                   static_cast<int>(parts.size()) * c.blocks * c.blockSeconds / 60, g_tuner.Enabled() ? "ON" : "OFF");
+        ctl_.StartSweep(parts);
+    }
+    void Cancel(const char* reason, uint64_t nowMs) {
+        ctl_.Cancel(reason);
+        shownAt_ = nowMs;
+    }
+    void OnSecond(uint64_t nowMs) {
+        const bool was = ctl_.running();
+        ctl_.OnSecond();
+        if (was && !ctl_.running()) shownAt_ = nowMs;   // the results (if any) start their display time now
+    }
+
+    std::vector<OverlayLine> Lines(uint64_t nowMs) const {
+        std::vector<OverlayLine> v;
+        if (ctl_.running()) {
+            if (ctl_.sweep()) {
+                v.push_back({Fmt(L"A/B sweep %d/%d (%ls): block %d/%d, ON/OFF = %ls", static_cast<int>(ctl_.partIndex()) + 1, static_cast<int>(ctl_.partCount()),
+                                 Widen(ComponentName(ctl_.currentComponent())).c_str(), ctl_.block() + 1, ctl_.totalBlocks(), ctl_.currentFixOn() ? L"ON" : L"OFF"), kYellow});
+            } else {
+                v.push_back({Fmt(L"A/B test: block %d/%d, CPU fix %ls", ctl_.block() + 1, ctl_.totalBlocks(), ctl_.currentFixOn() ? L"ON" : L"OFF"), kYellow});
+            }
+        } else if (!port_.results.empty() && nowMs < shownAt_ + static_cast<uint64_t>(port_.resultsSeconds) * 1000) {
+            v = port_.results;
+        }
+        return v;
+    }
+
+private:
+    void Begin(uint64_t nowMs) {
+        port_.results.clear();
+        port_.resultsSeconds = 0;
+        shownAt_ = nowMs;
+    }
+
+    PluginAbPort port_;
+    AbController<PluginAbPort> ctl_;
+    uint64_t shownAt_ = 0;
+};
+
 // ---------------------------------------------------------------- worker thread
 
 DWORD WINAPI WorkerMain(LPVOID) {
@@ -227,6 +407,9 @@ DWORD WINAPI WorkerMain(LPVOID) {
     sources::SetFrameLatency(syncOn ? g_cfg.sync.maxFrameLatency : 0);
     g_syncOn.store(syncOn, std::memory_order_relaxed);
     sources::SyncInfo lastSyncLogged;
+    AbUi ab;
+    bool keyAbDown = false, keySweepDown = false;
+    uint64_t nextAbSecond = 0;
 
     for (;;) {
         MsgWaitForMultipleObjects(0, nullptr, FALSE, 16, QS_ALLINPUT);
@@ -244,9 +427,34 @@ DWORD WINAPI WorkerMain(LPVOID) {
             log::Write("overlay %s", overlayOn ? "shown" : "hidden");
         }
         if (HotkeyPressed(g_cfg.keyCpuFix, keyCpuDown, focused)) {
-            g_tuner.SetEnabled(!g_tuner.Enabled());
-            toast = g_tuner.Enabled() ? L"CPU fix: ON" : L"CPU fix: OFF";
+            if (ab.running()) {
+                toast = L"A/B test running: press its key to cancel first";
+            } else {
+                g_tuner.SetEnabled(!g_tuner.Enabled());
+                toast = g_tuner.Enabled() ? L"CPU fix: ON" : L"CPU fix: OFF";
+            }
             toastUntil = now + 2500;
+            nextRefresh = 0;
+        }
+        const bool testKey = HotkeyPressed(g_cfg.keyAutoTest, keyAbDown, focused);
+        const bool sweepKey = HotkeyPressed(g_cfg.keyAutoSweep, keySweepDown, focused);
+        if (testKey || sweepKey) {
+            if (ab.running()) {
+                ab.Cancel("cancelled with the hotkey", now);
+            } else if (!SampleThisSecond().valid) {
+                toast = L"A/B test needs a game that is rendering";
+                toastUntil = now + 2500;
+            } else {
+                if (sweepKey) ab.StartSweep(now);
+                else ab.StartSingle(now);
+                nextAbSecond = now + 1000;
+            }
+            nextRefresh = 0;
+        }
+        if (ab.running() && now >= nextAbSecond) {   // once per second of gameplay
+            nextAbSecond += 1000;
+            if (now >= nextAbSecond) nextAbSecond = now + 1000;
+            ab.OnSecond(now);
             nextRefresh = 0;
         }
 
@@ -284,7 +492,8 @@ DWORD WINAPI WorkerMain(LPVOID) {
                                    std::memory_order_relaxed);
         }
 
-        g_tuner.Tick(stableRender, GetCurrentThreadId(), overlayOn || g_cfg.log);
+        // while the A/B test runs the tuner must sample regularly, otherwise tuning could land late in an ON block
+        g_tuner.Tick(stableRender, GetCurrentThreadId(), overlayOn || g_cfg.log || ab.running());
 
         if (g_cfg.log && now >= nextDiag) {  // diagnostics, written to the log file only, checked 4x per second
             nextDiag = now + 250;
@@ -356,7 +565,7 @@ DWORD WINAPI WorkerMain(LPVOID) {
                 nextWindowSearch = now + 1000;
             }
             if (!toast.empty() && now >= toastUntil) toast.clear();
-            g_overlay.Update(BuildLines(overlayOn, toast), game, g_cfg.overlay.corner);
+            g_overlay.Update(BuildLines(overlayOn, toast, ab.Lines(now)), game, g_cfg.overlay.corner);
         }
     }
 }
@@ -381,7 +590,10 @@ void Init() {
         log::Write("disabled by Enabled=0 in the ini, doing nothing");
         return;
     }
-    if (g_cfg.log) LogSystemInfo();
+    if (g_cfg.log) {
+        LogSystemInfo();
+        if (g_cfg.diagnostics.measureMemoryLatency) StartMemoryLatencyMeasurement();
+    }
 
     LARGE_INTEGER f;
     g_qpcFreq = (QueryPerformanceFrequency(&f) && f.QuadPart > 0) ? static_cast<uint64_t>(f.QuadPart) : 1;

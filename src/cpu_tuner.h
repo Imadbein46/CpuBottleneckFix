@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "config.h"
+#include "fix_components.h"
 
 namespace cbf {
 
@@ -49,6 +50,12 @@ public:
     // (overlay hidden, log off) it only keeps the two critical threads tuned and does a full scan once a minute.
     // renderThreadId = thread that calls Present (0 if unknown), selfThreadId = the calling thread (never tuned).
     void Tick(DWORD renderThreadId, DWORD selfThreadId, bool wantMetrics);
+
+    // Which parts of the fix are active (a FixComponent bit mask). Takes effect the next time the fix is switched on,
+    // so change it only while the fix is off. Used by the A/B sweep to test one part at a time.
+    void SetComponents(uint32_t mask) { components_.store(mask, std::memory_order_relaxed); }
+    uint32_t Components() const { return components_.load(std::memory_order_relaxed); }
+    bool UsesMmcss() const { return (Components() & kCompMmcss) != 0 && cfg_.useMmcss; }
 
     Metrics GetMetrics() const { return metrics_; }
     // One-line description of the `count` busiest threads (id, load, kernel share, name, module). Worker thread only.
@@ -102,6 +109,9 @@ private:
     void FreeSlot(int slot);
 
     CpuFixConfig cfg_;
+    std::atomic<uint32_t> components_{kCompAll};
+    bool Use(uint32_t c) const { return (components_.load(std::memory_order_relaxed) & c) != 0; }
+    bool ThreadTuningActive() const { return cfg_.threadTuning && (Use(kCompThreadPriority) || Use(kCompThreadPlacement)); }
     std::atomic<bool> enabled_{false};
     bool initialised_ = false;
 

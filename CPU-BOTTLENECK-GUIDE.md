@@ -65,6 +65,14 @@ active. Draw-call overhead differs a lot between a game's renderers; there is no
 * Hybrid Intel CPUs: the game thread should be on a P-core (the plugin prefers them for its tuned threads).
   Dual-CCD AMD X3D CPUs: make sure Windows Game Bar / the AMD 3D V-Cache driver is working.
 
+## Memory: the part of "CPU-bound" that is often not the CPU
+
+A game thread shown as 100 % busy includes the time it spends *waiting* for data from memory. With `Log=1` the log
+lists your caches and installed memory (type, rated speed, running speed) and notes when the memory runs at a
+standard JEDEC speed; `MeasureMemoryLatency=1` measures the real latency. A kit running below its rated speed (an
+XMP / EXPO profile not enabled in the BIOS) is one of the few cheap, real levers on a game-logic-bound thread.
+No software can enlarge the cache or lower the latency of the hardware itself.
+
 ## Step 6: hardware
 
 If the limiting thread is the game's own logic and nothing above changes it, the only real fix is a CPU with
@@ -158,7 +166,13 @@ in the same scene: close RivaTuner/MSI Afterburner OSD, and temporarily rename t
 ReShade / OptiScaler-style add-on), then compare FPS and the *busiest thread* percentage. This is a test, not a
 promise: if the percentage and FPS do not change, that tool is not your cost.
 
-## How to compare fairly
+## How to compare fairly (the plugin can do it for you)
+
+Press `Ctrl+F12` in a steady scene: the plugin alternates the CPU fix on and off in balanced blocks and reports the
+effect with a confidence interval (see the README). Doing it by hand with a stopwatch invites the mistakes
+the logs showed: scenes change between runs, and a few frame-capped or loading moments swamp a real difference.
+
+## How to compare by hand
 
 Use the overlay in the same slow scene, one change at a time, and note FPS and the *Limit:* line. If *Limit*
 changes from "CPU" to "GPU or VSync" you removed the CPU bottleneck. The CPU fix hotkey (Ctrl+F10) lets you

@@ -32,6 +32,7 @@ struct CpuFixConfig {
     bool disablePowerThrottling = true;
     ProcessPriority processPriority = ProcessPriority::AboveNormal;
     bool threadTuning = true;
+    bool threadPlacement = true;      // give the tuned threads an ideal processor (core hint)
     int workerThreads = 0;        // 0..6 extra busy background threads to give their own core (never a priority boost)
     ThreadPriority threadPriority = ThreadPriority::AboveNormal;
     bool preferPerformanceCores = true;
@@ -47,12 +48,27 @@ struct SyncConfig {
     int maxFrameLatency = 1;       // frames the CPU may queue ahead of the GPU while it is on (1..8)
 };
 
+struct AutoTestConfig {
+    int blocks = 12;                 // 8..24, multiple of 4
+    int blockSeconds = 12;           // 6..60
+    int warmupSeconds = 4;           // 0..blockSeconds-4 (must cover the tuner's sample interval)
+    double minEffectPercent = 1.0;   // smaller effects are never reported as help or harm
+};
+
+struct DiagnosticsConfig {
+    bool measureMemoryLatency = false;   // run a ~1.5 s memory-latency measurement at start (needs Log=1; uses up to 64-256 MB temporarily)
+};
+
 struct Config {
     bool enabled = true;
     bool log = false;
     Hotkey keyOverlay;
     Hotkey keyCpuFix;
     Hotkey keySync;
+    Hotkey keyAutoTest;
+    Hotkey keyAutoSweep;
+    AutoTestConfig autoTest;
+    DiagnosticsConfig diagnostics;
     SyncConfig sync;
     OverlayConfig overlay;
     CpuFixConfig cpu;

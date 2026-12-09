@@ -11,6 +11,11 @@ codebase to review, so the skill was applied while designing rather than as a re
 | `ClassifyBottleneck` | one pure function | heuristic thresholds | native unit tests |
 | `CpuTuner` | `Init`, `SetEnabled`, `Tick`, `GetMetrics` | CPU topology, hybrid-core ranking, per-thread load sampling, hysteresis, reversible changes | `CpuTuner` logs every action (`Log=1`) |
 | `ChooseTargets` | one pure function | critical-thread selection, worker hysteresis, de-duplication, deterministic ordering | native unit tests |
+| `AnalyzeAb`, `AbRunner` | `Start`, `OnSecond`, `Cancel`, `AnalyzeAb` | balanced schedule, block validity rules, drift-corrected regression, t-interval, verdict, "always restore the fix" | numpy/scipy cross-check, 5000-run simulations, runner invariants |
+| `AbController<Port>` | `StartSingle`, `StartSweep`, `Cancel`, `OnSecond` | which part is under test, the order of operations that keeps the fix consistent, restoring on every exit | `tests/test_controller.cpp`: fake game + recording fake tuner |
+| `RecommendedSettings` | one function | turns a sweep's verdicts into `[CpuFix]` ini lines | native unit tests |
+| `SummarizeCaches`, `ParseSmbiosDimms`, `SummarizeDimms`, `SummarizeLatency` | pure functions | cache grouping and notes; the SMBIOS type-17 parser; JEDEC / below-rating notes; picking L1/L2/L3/RAM from a latency curve | native tests; parser cross-checked against dmidecode; 20,000 corrupted tables |
+| `RunLatencyBenchmark` | one function | shuffled single-cycle pointer chase, alignment, timing | native tests; curve checked against the real cache sizes of the dev machine |
 | `Overlay` | `Create`, `Update`, `Destroy` | layered click-through window, DPI, positioning, focus rules | visual |
 | `sources` (**seam**) | `Init`, `Poll`, `PresentScope`, `Adapter` | MinHook, TLS nesting guard, last-error preservation, retry policy | log output |
 | adapters `D3D8/D3D9/DXGI/OpenGL/Vulkan` | one `Adapter` struct each | dummy-device vtable discovery, per-API quirks | log output |

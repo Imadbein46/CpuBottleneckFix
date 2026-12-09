@@ -5,11 +5,14 @@
 #include <cpuid.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
 
 #include "log.h"
+#include "hw_report.h"
+#include "latency_bench.h"
 #include "power_guids.h"
 
 namespace cbf {
@@ -78,6 +81,8 @@ void LogSystemInfo() {
     const long hags = ReadDword(regGet, HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers", L"HwSchMode");
     log::Write("system: hardware GPU scheduling (HAGS) %s", hags == 2 ? "ON" : (hags == 1 ? "off" : "unknown/not set"));
 
+    LogCacheAndMemory();
+
     // active power plan
     HMODULE pp = LoadLibraryW(L"powrprof.dll");
     auto getScheme = Resolve<DWORD(WINAPI*)(HKEY, GUID**)>(pp, "PowerGetActiveScheme");
@@ -135,6 +140,94 @@ void LogLoadedModules() {
         line += " " + n;
     }
     log::Write("%s", line.c_str());
+}
+
+namespace {
+
+int CountBits(ULONG_PTR m) {
+    int n = 0;
+    for (; m; m &= (m - 1)) ++n;
+    return n;
+}
+
+std::vector<CacheRecord> CollectCaches() {
+    std::vector<CacheRecord> out;
+    auto fn = Resolve<BOOL(WINAPI*)(LOGICAL_PROCESSOR_RELATIONSHIP, PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, PDWORD)>(GetModuleHandleW(L"kernel32.dll"), "GetLogicalProcessorInformationEx");
+    if (!fn) return out;
+    DWORD len = 0;
+    fn(RelationCache, nullptr, &len);
+    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || len == 0) return out;
+    std::vector<BYTE> buf(len);
+    if (!fn(RelationCache, reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()), &len)) return out;
+    for (DWORD off = 0; off + 8 <= len;) {
+        auto* r = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
+        if (r->Size == 0) break;
+        if (r->Relationship == RelationCache) {
+            CacheRecord c;
+            c.level = r->Cache.Level;
+            c.kind = r->Cache.Type == CacheInstruction ? 'I' : (r->Cache.Type == CacheData ? 'D' : (r->Cache.Type == CacheTrace ? 'T' : 'U'));
+            c.sizeBytes = r->Cache.CacheSize;
+            c.sharingCpus = CountBits(r->Cache.GroupMask.Mask);   // the first processor group is enough for the usual single-group system
+            out.push_back(c);
+        }
+        off += r->Size;
+    }
+    return out;
+}
+
+std::vector<DimmInfo> ReadDimms() {
+    auto fn = Resolve<UINT(WINAPI*)(DWORD, DWORD, PVOID, DWORD)>(GetModuleHandleW(L"kernel32.dll"), "GetSystemFirmwareTable");
+    if (!fn) return {};
+    const DWORD kRSMB = 0x52534D42;   // 'RSMB': the raw SMBIOS tables
+    const UINT need = fn(kRSMB, 0, nullptr, 0);
+    if (need < 8) return {};
+    std::vector<BYTE> buf(need);
+    const UINT got = fn(kRSMB, 0, buf.data(), need);
+    if (got < 8 || got > need) return {};
+    // RawSMBIOSData: Used20CallingMethod, SMBIOSMajorVersion, SMBIOSMinorVersion, DmiRevision, DWORD Length, then the table
+    DWORD length = static_cast<DWORD>(buf[4]) | (static_cast<DWORD>(buf[5]) << 8) | (static_cast<DWORD>(buf[6]) << 16) | (static_cast<DWORD>(buf[7]) << 24);
+    if (length > got - 8) length = got - 8;
+    return ParseSmbiosDimms(buf.data() + 8, length);
+}
+
+DWORD WINAPI LatencyThread(LPVOID) {
+    const std::vector<CacheRecord> caches = CollectCaches();
+    const uint64_t l1 = LargestCache(caches, 1), l2 = LargestCache(caches, 2), l3 = LargestCache(caches, 3);
+    const uint64_t kMB = 1024ull * 1024ull;
+    uint64_t maxBytes = std::min<uint64_t>(256 * kMB, std::max<uint64_t>(64 * kMB, l3 * 4));
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) maxBytes = std::min<uint64_t>(maxBytes, ms.ullAvailPhys / 8);   // never more than an eighth of the free RAM
+    if (maxBytes < 1 * kMB) {
+        log::Write("memory latency: skipped, not enough free memory");
+        return 0;
+    }
+    log::Write("memory latency: measuring (about 1-2 seconds, up to %lu MB, on a separate thread)...", static_cast<unsigned long>(maxBytes / kMB));
+    const std::vector<LatencyPoint> pts = RunLatencyBenchmark(maxBytes, 0.08);
+    for (const std::string& line : SummarizeLatency(pts, l1, l2, l3)) log::Write("%s", line.c_str());
+    std::string curve = "memory latency curve:";
+    char b[64];
+    for (const LatencyPoint& p : pts) {
+        std::snprintf(b, sizeof(b), " %lluK=%.1f", static_cast<unsigned long long>(p.bytes / 1024), p.ns);
+        curve += b;
+        if (curve.size() > 480) {
+            log::Write("%s", curve.c_str());
+            curve = "memory latency curve (cont.):";
+        }
+    }
+    log::Write("%s ns", curve.c_str());
+    return 0;
+}
+
+}  // namespace
+
+void LogCacheAndMemory() {
+    for (const std::string& line : SummarizeCaches(CollectCaches())) log::Write("system: %s", line.c_str());
+    for (const std::string& line : SummarizeDimms(ReadDimms())) log::Write("system: %s", line.c_str());
+}
+
+void StartMemoryLatencyMeasurement() {
+    if (HANDLE t = CreateThread(nullptr, 0, &LatencyThread, nullptr, 0, nullptr)) CloseHandle(t);
 }
 
 }  // namespace cbf
