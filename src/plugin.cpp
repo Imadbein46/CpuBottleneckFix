@@ -109,6 +109,8 @@ std::vector<OverlayLine> BuildLines(bool statsOn, const std::wstring& toast, con
             lines.push_back({L"Waiting for frames...", kGrey});
             const std::string hooked = sources::AttachedNames();
             lines.push_back({hooked.empty() ? L"No graphics API detected yet" : Fmt(L"Hooked: %ls", Widen(hooked.c_str()).c_str()), kGrey});
+            if (sources::HooksTampered()) lines.push_back({L"A hook was removed by another tool (see the log)", kYellow});
+            if (const int vt = sources::DxgiVtablePatchCount()) lines.push_back({Fmt(L"DXGI fallback layer active (%d method-table patches)", vt), kGrey});
         } else if (s.msSinceLastFrame > 2000.0) {
             lines.push_back({Fmt(L"No frames for %.1f s", s.msSinceLastFrame / 1000.0), kYellow});
         } else {
@@ -592,6 +594,7 @@ void Init() {
     }
     if (g_cfg.log) {
         LogSystemInfo();
+        SnapshotModules();
         if (g_cfg.diagnostics.measureMemoryLatency) StartMemoryLatencyMeasurement();
     }
 

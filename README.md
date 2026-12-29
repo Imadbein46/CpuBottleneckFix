@@ -77,6 +77,12 @@ to compare ON and OFF on your system.
 
 ## What changed in 1.1 - 1.9 (driven by real-world logs)
 
+* **1.9.2** Investigation of "Waiting for frames" (`INVESTIGATION.md`): reproduced with real MinHook that a hooker
+  installed earlier, which re-writes its jump around each call, undoes the plugin's hook after one frame. The log now
+  says before hooking whether a function is already patched and into which module that patch leads.
+* **1.9.1** A second interception layer patches the swap chain's method table, which keeps counting frames when the
+  code hook has been undone. Also: a tamper notice on the overlay, the DLLs loaded since start-up when a hook is
+  changed, a corrected `Present1` log message, and memory latency taken as the minimum of three runs.
 * **1.9** Cache and memory report in the log, and an optional memory-latency measurement (see *Cache and memory*).
   Requested as "3D V-Cache on any Intel CPU" plus `UnifiedMemory` / `UnifiedMemoryLatency` options; none of that can
   be done in software, so the plugin reports and measures the real thing instead of adding settings that do nothing.
@@ -283,6 +289,12 @@ tool, and a `note:` line names it. Everything that hooks Present runs on the gam
 exactly the thread that limits many CPU-bound games, so each extra hook costs a little frame time there.
 
 ## Troubleshooting
+
+* **Overlay stays on *Waiting for frames*** while the game runs: another tool's hook can undo the plugin's (see
+  `INVESTIGATION.md`). With `Log=1`, look for `note: ... was ALREADY patched by another tool ... leads into <module>`.
+  If that is RivaTuner (`RTSSHooks`), close it, or in RTSS enable *Use Microsoft Detours API hooking* for the game,
+  and compare. Since 1.9.1 the plugin also patches the swap chain's method table (Direct3D 10/11/12), which such
+  tools do not undo.
 
 * Overlay says *Waiting for frames... No graphics API detected*: the game uses an API that is not hooked (see
   limits) or hasn't created its device yet.

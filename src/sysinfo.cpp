@@ -118,21 +118,31 @@ void LogSystemInfo() {
     }
 }
 
-void LogLoadedModules() {
+namespace {
+std::vector<std::string> ListModuleNames() {
+    std::vector<std::string> names;
     HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
     auto enumModules = Resolve<BOOL(WINAPI*)(HANDLE, HMODULE*, DWORD, LPDWORD)>(k32, "K32EnumProcessModules");
     auto baseName = Resolve<DWORD(WINAPI*)(HANDLE, HMODULE, LPWSTR, DWORD)>(k32, "K32GetModuleBaseNameW");
-    if (!enumModules || !baseName) return;
+    if (!enumModules || !baseName) return names;
     std::vector<HMODULE> mods(1024);
     DWORD needed = 0;
-    if (!enumModules(GetCurrentProcess(), mods.data(), static_cast<DWORD>(mods.size() * sizeof(HMODULE)), &needed)) return;
+    if (!enumModules(GetCurrentProcess(), mods.data(), static_cast<DWORD>(mods.size() * sizeof(HMODULE)), &needed)) return names;
     const size_t count = std::min<size_t>(needed / sizeof(HMODULE), mods.size());
-    std::string line = "modules:";
     for (size_t i = 0; i < count; ++i) {
         wchar_t name[128];
         if (!baseName(GetCurrentProcess(), mods[i], name, 128)) continue;
         std::string n;
         for (const wchar_t* p = name; *p && n.size() < 60; ++p) n.push_back((*p >= 32 && *p < 127) ? static_cast<char>(*p) : '?');
+        names.push_back(n);
+    }
+    return names;
+}
+std::vector<std::string> g_snapshot;   // init / worker threads only, never from the render thread
+
+void LogNames(const char* prefix, const std::vector<std::string>& names) {
+    std::string line = prefix;
+    for (const std::string& n : names) {
         if (line.size() + n.size() + 2 > 460) {
             log::Write("%s", line.c_str());
             line = "modules (cont.):";
@@ -140,6 +150,24 @@ void LogLoadedModules() {
         line += " " + n;
     }
     log::Write("%s", line.c_str());
+}
+}  // namespace
+
+void LogLoadedModules() { LogNames("modules:", ListModuleNames()); }
+
+void SnapshotModules() { g_snapshot = ListModuleNames(); }
+
+void LogNewModules(const char* why) {
+    if (g_snapshot.empty()) return;
+    const std::vector<std::string> now = ListModuleNames();
+    std::vector<std::string> added;
+    for (const std::string& n : now) if (std::find(g_snapshot.begin(), g_snapshot.end(), n) == g_snapshot.end()) added.push_back(n);
+    if (added.empty()) {
+        log::Write("modules loaded since start-up (%s): none", why);
+    } else {
+        LogNames((std::string("modules loaded since start-up (") + why + "):").c_str(), added);
+        g_snapshot = now;   // report each batch once
+    }
 }
 
 namespace {

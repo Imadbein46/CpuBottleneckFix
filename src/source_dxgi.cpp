@@ -7,6 +7,7 @@
 
 #include "log.h"
 #include "sources.h"
+#include "vtable_patch.h"
 
 namespace cbf {
 namespace sources {
@@ -105,16 +106,16 @@ inline void SyncHook(IDXGISwapChain* sc, UINT syncInterval, UINT flags) {
 
 // ---- the first few calls are logged in detail: which object, which thread, which code the vtable points to ----
 std::atomic<uint32_t> g_callsLogged{0};
-void LogFirstCalls(IDXGISwapChain* self, const char* which, void* hookedTarget) {
+void LogFirstCalls(IDXGISwapChain* self, const char* which, void* hookedTarget, int slotIndex) {
     if (g_callsLogged.fetch_add(1, std::memory_order_relaxed) >= 3) return;
-    void* slot = Method(self, 8);
+    void* slot = Method(self, slotIndex);   // Present is slot 8, Present1 is slot 22: compare like with like
     if (slot == hookedTarget) {
-        log::Write("DXGI %s called: swap chain %p, thread %lu, its Present code is the hooked code (in %s, %s)", which, static_cast<void*>(self),
-                   static_cast<unsigned long>(GetCurrentThreadId()), ModuleOf(slot).c_str(), ModuleKind(slot).c_str());
+        log::Write("DXGI %s called: swap chain %p, thread %lu, its %s code is the hooked code (in %s, %s)", which, static_cast<void*>(self),
+                   static_cast<unsigned long>(GetCurrentThreadId()), which, ModuleOf(slot).c_str(), ModuleKind(slot).c_str());
     } else {
         // not an error: another tool's function sits in the swap chain's vtable and calls through to the hooked code
-        log::Write("DXGI %s called: swap chain %p, thread %lu, its Present entry is in %s (%s) and calls on into the hooked code in %s (%s)", which, static_cast<void*>(self),
-                   static_cast<unsigned long>(GetCurrentThreadId()), ModuleOf(slot).c_str(), ModuleKind(slot).c_str(), ModuleOf(hookedTarget).c_str(), ModuleKind(hookedTarget).c_str());
+        log::Write("DXGI %s called: swap chain %p, thread %lu, its %s entry is in %s (%s) and calls on into the hooked code in %s (%s)", which, static_cast<void*>(self),
+                   static_cast<unsigned long>(GetCurrentThreadId()), which, ModuleOf(slot).c_str(), ModuleKind(slot).c_str(), ModuleOf(hookedTarget).c_str(), ModuleKind(hookedTarget).c_str());
     }
 }
 
@@ -140,13 +141,101 @@ void Record(std::atomic<void*>* arr, void* p) {
         if (v == nullptr && arr[i].compare_exchange_strong(expected, p)) return;
     }
 }
+// ---- second layer: patch the swap chain's method table (data) as well as the code. Something in the process
+// ---- removes inline hooks shortly after start-up (the log's "RESTORED to its original bytes"); a vtable entry survives that.
+constexpr int kMaxVt = 4;
+VtableSlotPatch g_vtPresent[kMaxVt], g_vtPresent1[kMaxVt];
+int g_vtPresentCount = 0, g_vtPresent1Count = 0;
+bool g_vtReported[2 * kMaxVt] = {};
+std::atomic<void*> g_pendingVt[8], g_pendingVt1[8];
+std::atomic<void**> g_lastVt{nullptr}, g_lastVt1{nullptr};
+
+// pointer-sized write into a read-only data page, atomically (the render thread may be reading the entry)
+bool WriteSlot(void** where, void* value) {
+    DWORD old = 0;
+    if (!VirtualProtect(reinterpret_cast<void*>(where), sizeof(void*), PAGE_READWRITE, &old)) return false;
+    InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(where), value);
+    DWORD ignored = 0;
+    VirtualProtect(reinterpret_cast<void*>(where), sizeof(void*), old, &ignored);
+    return true;
+}
+
+template <int N>
+HRESULT STDMETHODCALLTYPE VtPresent(IDXGISwapChain* self, UINT sync, UINT flags) {
+    auto orig = reinterpret_cast<PresentFn>(g_vtPresent[N].original);
+    if (flags & DXGI_PRESENT_TEST) return orig(self, sync, flags);
+    SyncHook(self, sync, flags);
+    PresentScope scope(reinterpret_cast<uintptr_t>(self), "DXGI (D3D10/11/12)");   // nested inside an inline hook, if that still exists: counted once
+    return orig(self, sync, flags);
+}
+template <int N>
+HRESULT STDMETHODCALLTYPE VtPresent1(IDXGISwapChain1* self, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* params) {
+    auto orig = reinterpret_cast<Present1Fn>(g_vtPresent1[N].original);
+    if (flags & DXGI_PRESENT_TEST) return orig(self, sync, flags, params);
+    SyncHook(self, sync, flags);
+    PresentScope scope(reinterpret_cast<uintptr_t>(self), "DXGI (D3D10/11/12)");
+    return orig(self, sync, flags, params);
+}
+void* const kVtPresent[kMaxVt] = {reinterpret_cast<void*>(&VtPresent<0>), reinterpret_cast<void*>(&VtPresent<1>), reinterpret_cast<void*>(&VtPresent<2>), reinterpret_cast<void*>(&VtPresent<3>)};
+void* const kVtPresent1[kMaxVt] = {reinterpret_cast<void*>(&VtPresent1<0>), reinterpret_cast<void*>(&VtPresent1<1>), reinterpret_cast<void*>(&VtPresent1<2>), reinterpret_cast<void*>(&VtPresent1<3>)};
+
+bool PatchPresentVtable(void** vt) {   // slot 8 exists in every swap chain
+    if (!vt) return false;
+    for (int i = 0; i < g_vtPresentCount; ++i) if (g_vtPresent[i].vtable == vt) return false;   // this table is already handled
+    if (g_vtPresentCount >= kMaxVt) return false;
+    const int k = g_vtPresentCount;
+    if (!PatchVtableSlot(vt, 8, kVtPresent[k], g_vtPresent[k], &WriteSlot)) return false;
+    ++g_vtPresentCount;
+    log::Write("DXGI vtable: patched Present (slot 8) of the swap chain method table at %p; it previously pointed into %s (%s)", reinterpret_cast<void*>(vt), ModuleOf(g_vtPresent[k].original).c_str(),
+               ModuleKind(g_vtPresent[k].original).c_str());
+    return true;
+}
+bool PatchPresent1Vtable(void** vt) {   // only call with a table of an object that implements IDXGISwapChain1
+    if (!vt) return false;
+    for (int i = 0; i < g_vtPresent1Count; ++i) if (g_vtPresent1[i].vtable == vt) return false;
+    if (g_vtPresent1Count >= kMaxVt) return false;
+    const int k = g_vtPresent1Count;
+    if (!PatchVtableSlot(vt, 22, kVtPresent1[k], g_vtPresent1[k], &WriteSlot)) return false;
+    ++g_vtPresent1Count;
+    log::Write("DXGI vtable: patched Present1 (slot 22) of the swap chain method table at %p; it previously pointed into %s (%s)", reinterpret_cast<void*>(vt), ModuleOf(g_vtPresent1[k].original).c_str(),
+               ModuleKind(g_vtPresent1[k].original).c_str());
+    return true;
+}
+
+// Remember the method table of the object a Present call arrived on; the worker patches it. Runs once per distinct table.
+inline void NoteVtable(void* self, bool present1) {
+    void** vt = *reinterpret_cast<void***>(self);
+    std::atomic<void**>& last = present1 ? g_lastVt1 : g_lastVt;
+    if (vt == last.load(std::memory_order_relaxed)) return;
+    last.store(vt, std::memory_order_relaxed);
+    Record(present1 ? g_pendingVt1 : g_pendingVt, reinterpret_cast<void*>(vt));
+}
+
+// Did another tool replace one of our entries? (Only logged: re-patching could make two detours call each other.)
+void VerifyVtablePatches() {
+    for (int i = 0; i < g_vtPresentCount; ++i) {
+        if (!g_vtReported[i] && !VtableSlotIsOurs(g_vtPresent[i])) {
+            g_vtReported[i] = true;
+            log::Write("DXGI vtable: the Present entry we patched was replaced by another tool (now in %s, %s)", ModuleOf(g_vtPresent[i].vtable[8]).c_str(), ModuleKind(g_vtPresent[i].vtable[8]).c_str());
+        }
+    }
+    for (int i = 0; i < g_vtPresent1Count; ++i) {
+        if (!g_vtReported[kMaxVt + i] && !VtableSlotIsOurs(g_vtPresent1[i])) {
+            g_vtReported[kMaxVt + i] = true;
+            log::Write("DXGI vtable: the Present1 entry we patched was replaced by another tool (now in %s, %s)", ModuleOf(g_vtPresent1[i].vtable[22]).c_str(), ModuleKind(g_vtPresent1[i].vtable[22]).c_str());
+        }
+    }
+}
+
 // Runs inside the game's swap-chain creation call. Takes no lasting reference and only records two addresses.
 void NoteSwapChain(IDXGISwapChain* sc) {
     if (!sc) return;
     Record(g_discPresent, Method(sc, 8));
+    Record(g_pendingVt, reinterpret_cast<void*>(*reinterpret_cast<void***>(sc)));
     IDXGISwapChain1* sc1 = nullptr;
     if (SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&sc1))) && sc1) {
         Record(g_discPresent1, Method(sc1, 22));
+        Record(g_pendingVt1, reinterpret_cast<void*>(*reinterpret_cast<void***>(sc1)));
         sc1->Release();
     }
 }
@@ -203,6 +292,14 @@ void* const kExtraPresent[3] = {reinterpret_cast<void*>(&ExtraPresent<0>), reint
 void* const kExtraPresent1[3] = {reinterpret_cast<void*>(&ExtraPresent1<0>), reinterpret_cast<void*>(&ExtraPresent1<1>), reinterpret_cast<void*>(&ExtraPresent1<2>)};
 
 void PollDiscovery() {
+    for (int i = 0; i < 8; ++i) {   // method tables seen on real Present / Present1 calls and on real swap-chain creations
+        if (void* v = g_pendingVt[i].exchange(nullptr)) PatchPresentVtable(static_cast<void**>(v));
+        if (void* v = g_pendingVt1[i].exchange(nullptr)) {
+            PatchPresent1Vtable(static_cast<void**>(v));
+            PatchPresentVtable(static_cast<void**>(v));      // the same object also has Present
+        }
+    }
+    VerifyVtablePatches();
     for (int i = 0; i < kMaxDiscovered; ++i) {
         void* p = g_discPresent[i].load(std::memory_order_relaxed);
         if (p && !Known(p)) {
@@ -227,7 +324,8 @@ void PollDiscovery() {
 
 HRESULT STDMETHODCALLTYPE Present(IDXGISwapChain* self, UINT sync, UINT flags) {
     if (flags & DXGI_PRESENT_TEST) return reinterpret_cast<PresentFn>(g_present)(self, sync, flags);  // shows nothing
-    LogFirstCalls(self, "Present", g_presentTarget);
+    LogFirstCalls(self, "Present", g_presentTarget, 8);
+    NoteVtable(self, false);
     SyncHook(self, sync, flags);
     PresentScope scope(reinterpret_cast<uintptr_t>(self), "DXGI (D3D10/11/12)");
     return reinterpret_cast<PresentFn>(g_present)(self, sync, flags);
@@ -235,7 +333,8 @@ HRESULT STDMETHODCALLTYPE Present(IDXGISwapChain* self, UINT sync, UINT flags) {
 
 HRESULT STDMETHODCALLTYPE Present1(IDXGISwapChain1* self, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* params) {
     if (flags & DXGI_PRESENT_TEST) return reinterpret_cast<Present1Fn>(g_present1)(self, sync, flags, params);
-    LogFirstCalls(self, "Present1", g_present1Target);
+    LogFirstCalls(self, "Present1", g_present1Target, 22);
+    NoteVtable(self, true);
     SyncHook(self, sync, flags);
     PresentScope scope(reinterpret_cast<uintptr_t>(self), "DXGI (D3D10/11/12)");
     return reinterpret_cast<Present1Fn>(g_present1)(self, sync, flags, params);
@@ -278,11 +377,14 @@ bool Attach() {
     bool any = false;
     if (chain) {
         g_presentTarget = Method(chain, 8);
+        const bool vtablePatched = PatchPresentVtable(*reinterpret_cast<void***>(chain));   // second layer, see above
         any |= InstallHook(Method(chain, 8), reinterpret_cast<void*>(&Present), &g_present, "IDXGISwapChain::Present");
+        any |= vtablePatched;
         MarkKnown(Method(chain, 8));
         IDXGISwapChain1* chain1 = nullptr;
         if (SUCCEEDED(chain->QueryInterface(IID_PPV_ARGS(&chain1))) && chain1) {
             g_present1Target = Method(chain1, 22);
+            PatchPresent1Vtable(*reinterpret_cast<void***>(chain1));
             any |= InstallHook(Method(chain1, 22), reinterpret_cast<void*>(&Present1), &g_present1, "IDXGISwapChain1::Present1");
             MarkKnown(Method(chain1, 22));
             chain1->Release();
@@ -311,6 +413,13 @@ bool Attach() {
 }
 
 }  // namespace
+
+int DxgiVtablePatchCount() {
+    int n = 0;
+    for (int i = 0; i < g_vtPresentCount; ++i) n += g_vtPresent[i].active ? 1 : 0;
+    for (int i = 0; i < g_vtPresent1Count; ++i) n += g_vtPresent1[i].active ? 1 : 0;
+    return n;
+}
 
 SyncInfo GetSyncInfo() {
     SyncInfo s;

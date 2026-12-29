@@ -1,11 +1,14 @@
 #include "sources.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
 
 #include "MinHook.h"
+#include "jump_decode.h"
 #include "log.h"
+#include "sysinfo.h"
 
 namespace cbf {
 namespace sources {
@@ -22,6 +25,7 @@ constexpr int kMaxAttempts = 3;
 bool g_attached[kCount] = {};
 int g_attempts[kCount] = {};
 bool g_inited = false;
+std::atomic<bool> g_tampered{false};
 
 // Remember the first bytes of every hooked function before and after patching, so that VerifyHooks() can tell
 // whether our hook is still in place, was restored to the original, or had another hook installed on top.
@@ -91,7 +95,33 @@ std::string ModuleKind(const void* address) {
     return "other folder";
 }
 
+// Follows the jump(s) at the start of a function until the destination lies inside a module; "" if it is not patched.
+static std::string ExistingHookOwner(const void* target) {
+    uint64_t at = reinterpret_cast<uintptr_t>(target);
+    bool patched = false;
+    for (int hop = 0; hop < 4; ++hop) {
+        unsigned char code[6] = {};
+        if (!ReadBytes(reinterpret_cast<const void*>(static_cast<uintptr_t>(at)), code, 6)) break;
+        const Jump j = DecodeJump(code, at, sizeof(void*) == 8);
+        if (!j.found) break;
+        uint64_t dest = j.address;
+        if (j.indirect) {
+            uintptr_t pointer = 0;
+            if (!ReadBytes(reinterpret_cast<const void*>(static_cast<uintptr_t>(j.address)), reinterpret_cast<unsigned char*>(&pointer), sizeof(pointer))) break;
+            dest = pointer;
+        }
+        patched = true;
+        const std::string mod = ModuleOf(reinterpret_cast<const void*>(static_cast<uintptr_t>(dest)));
+        if (mod != "?" && mod != ModuleOf(target)) return mod;
+        at = dest;   // a relay stub outside any module: follow it
+    }
+    return patched ? std::string("memory that belongs to no module") : std::string();
+}
+
+bool HooksTampered() { return g_tampered.load(std::memory_order_relaxed); }
+
 void VerifyHooks() {
+    bool changed = false;
     for (int i = 0; i < g_recordCount; ++i) {
         HookRecord& r = g_records[i];
         if (r.state != 0) continue;
@@ -100,11 +130,17 @@ void VerifyHooks() {
         if (std::memcmp(now, r.after, 8) == 0) continue;
         if (std::memcmp(now, r.before, 8) == 0) {
             r.state = 1;
+            changed = true;
             log::Write("hook check: %s was RESTORED to its original bytes - something removed our hook", r.what);
         } else {
             r.state = 2;
+            changed = true;
             log::Write("hook check: %s first bytes changed - another hook was installed on top of ours (usually harmless)", r.what);
         }
+    }
+    if (changed) {
+        g_tampered.store(true, std::memory_order_relaxed);
+        LogNewModules("a hook was removed or changed");   // the culprit usually loaded in the seconds before
     }
 }
 
@@ -124,6 +160,10 @@ bool InstallHook(void* target, void* detour, void** original, const char* what) 
     if (!target) return false;
     unsigned char before[8] = {};
     ReadBytes(target, before, 8);
+    const std::string owner = ExistingHookOwner(target);
+    if (!owner.empty())
+        log::Write("note: %s was ALREADY patched by another tool before the plugin; its jump leads into %s. A tool that re-writes its own jump around each call can undo our code hook (DXGI Present is also covered by the method-table layer)",
+                   what, owner.c_str());
     MH_STATUS st = MH_CreateHook(target, detour, original);
     if (st == MH_ERROR_ALREADY_CREATED) return true;  // another detour with the same signature already covers it
     if (st != MH_OK) {

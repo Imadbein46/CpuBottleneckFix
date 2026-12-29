@@ -40,6 +40,9 @@ SyncInfo GetSyncInfo();
 // value back. Applied from the presenting thread at the next Present; has no effect on Direct3D 12.
 void SetFrameLatency(int frames);
 
+int DxgiVtablePatchCount();     // how many swap-chain method-table entries are patched (the second, more robust layer)
+bool HooksTampered();           // some hook was removed or changed by another tool after it was installed
+
 bool Init();                    // initialises MinHook and the thread-local storage. Call once.
 void Shutdown();                // removes every hook
 void Poll();                    // attaches adapters whose API appeared; call every ~250 ms from ONE thread

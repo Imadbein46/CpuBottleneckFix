@@ -147,6 +147,9 @@ static void TestLatencyBenchmark() {
     CHECK(pts.size() == 8);                                     // 8 KB .. 1 MB, powers of two
     uint64_t prev = 0;
     for (const LatencyPoint& q : pts) { CHECK(std::isfinite(q.ns) && q.ns > 0.05 && q.ns < 10000.0); CHECK(q.bytes > prev); prev = q.bytes; }
+    // a dependent load cannot finish in under ~0.3 ns on any CPU (it needs several cycles): a smaller number means the compiler
+    // deleted the walk, i.e. the benchmark is measuring nothing.
+    CHECK(pts.front().ns >= 0.3);
     CHECK(RunLatencyBenchmark(4 * KB, 0.001).empty());          // below the first region: nothing to measure
 }
 

@@ -22,7 +22,8 @@ volatile uint32_t g_sink = 0;   // keeps the walk from being optimised away
 double Seconds(std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) { return std::chrono::duration<double>(b - a).count(); }
 
 // Average time of one dependent load, in ns, for a region of `count` nodes. Returns <0 if it cannot be allocated.
-double ChaseNs(size_t count, double seconds) {
+// The minimum of `repeats` runs rejects interference from other threads (a game loading in parallel): noise only ever adds time.
+double ChaseNs(size_t count, double seconds, int repeats) {
     uint8_t* raw = new (std::nothrow) uint8_t[count * kLine + kLine];
     if (!raw) return -1.0;
     void* aligned = raw;
@@ -45,17 +46,22 @@ double ChaseNs(size_t count, double seconds) {
     uint32_t idx = 0;
     for (size_t i = 0; i < count; ++i) idx = nodes[idx].next;   // one lap to bring everything into the caches it will fit in
 
-    uint64_t steps = 0;
-    const auto t0 = std::chrono::steady_clock::now();
-    auto t1 = t0;
-    do {
-        for (int k = 0; k < 4096; ++k) idx = nodes[idx].next;
-        steps += 4096;
-        t1 = std::chrono::steady_clock::now();
-    } while (Seconds(t0, t1) < seconds);
-    g_sink = idx;
+    double best = -1.0;
+    for (int r = 0; r < repeats; ++r) {
+        uint64_t steps = 0;
+        const auto t0 = std::chrono::steady_clock::now();
+        auto t1 = t0;
+        do {
+            for (int k = 0; k < 4096; ++k) idx = nodes[idx].next;
+            steps += 4096;
+            t1 = std::chrono::steady_clock::now();
+        } while (Seconds(t0, t1) < seconds / repeats);
+        const double ns = Seconds(t0, t1) * 1e9 / static_cast<double>(steps);
+        if (best < 0 || ns < best) best = ns;
+    }
+    g_sink = idx;   // keeps the whole walk alive: without a use of idx the compiler may delete it and report ~0 ns
     delete[] raw;
-    return Seconds(t0, t1) * 1e9 / static_cast<double>(steps);
+    return best;
 }
 
 }  // namespace
@@ -63,7 +69,7 @@ double ChaseNs(size_t count, double seconds) {
 std::vector<LatencyPoint> RunLatencyBenchmark(uint64_t maxBytes, double secondsPerPoint) {
     std::vector<LatencyPoint> out;
     for (uint64_t bytes = 8ull * 1024; bytes <= maxBytes; bytes *= 2) {
-        const double ns = ChaseNs(static_cast<size_t>(bytes / kLine), secondsPerPoint);
+        const double ns = ChaseNs(static_cast<size_t>(bytes / kLine), secondsPerPoint, 3);
         if (ns > 0) out.push_back({bytes, ns});
     }
     return out;
