@@ -90,6 +90,8 @@ void LoadConfig(const wchar_t* ini, Config& cfg) {
     o.bottleneck = ReadBool(ini, L"Overlay", L"ShowBottleneck", o.bottleneck);
     o.cpuFixState = ReadBool(ini, L"Overlay", L"ShowCpuFixState", o.cpuFixState);
     o.syncInfo = ReadBool(ini, L"Overlay", L"ShowSyncInfo", o.syncInfo);
+    o.cpuMeter = ReadBool(ini, L"Overlay", L"ShowCpuMeter", o.cpuMeter);
+    o.advice = ReadBool(ini, L"Overlay", L"ShowAdvice", o.advice);
 
     cfg.sync.enabledAtStart = ReadBool(ini, L"Sync", L"Enabled", cfg.sync.enabledAtStart);
     cfg.sync.maxFrameLatency = ReadInt(ini, L"Sync", L"MaxFrameLatency", cfg.sync.maxFrameLatency, 1, 8);
