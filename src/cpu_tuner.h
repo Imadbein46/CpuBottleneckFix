@@ -27,6 +27,7 @@ public:
     struct Metrics {
         bool valid = false;            // at least two samples taken
         double processLoad = 0;        // 0..1 of all CPUs available to the process
+        double otherLoad = -1;         // 0..1 of all CPUs used by other programs, -1 = unknown
         double hottestThreadLoad = 0;  // 0..1 of one core, busiest thread
         double hottestKernelShare = 0; // share of that thread's busy time spent in kernel mode (drivers, syscalls)
         DWORD hottestTid = 0;
@@ -157,6 +158,7 @@ private:
     uint64_t lastSampleQpc_ = 0;   // last time a sample succeeded (basis for load deltas)
     uint64_t lastFullQpc_ = 0;     // last full scan of all threads
     uint64_t lastProcCpu100ns_ = 0;
+    uint64_t lastSysTotal100ns_ = 0, lastSysIdle100ns_ = 0;
     uint64_t qpcFreq_ = 1;
     int samples_ = 0;
     DWORD mainTid_ = 0;
