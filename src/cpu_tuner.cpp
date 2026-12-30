@@ -540,6 +540,14 @@ void CpuTuner::Sample(uint64_t now, DWORD renderTid, DWORD selfTid) {
     FILETIME c, e, k, u;
     if (GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u)) procCpu = FileTime100ns(k) + FileTime100ns(u);
 
+    // whole-system times (summed over all CPUs; kernel time includes idle time)
+    uint64_t sysTotal = 0, sysIdle = 0;
+    FILETIME idle, sysKernel, sysUser;
+    if (singleGroup_ && GetSystemTimes(&idle, &sysKernel, &sysUser)) {
+        sysIdle = FileTime100ns(idle);
+        sysTotal = FileTime100ns(sysKernel) + FileTime100ns(sysUser);
+    }
+
     // list this process's threads
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
     if (snap == INVALID_HANDLE_VALUE) return;  // try again at the next sample
@@ -671,6 +679,12 @@ void CpuTuner::Sample(uint64_t now, DWORD renderTid, DWORD selfTid) {
         const double procDelta = procCpu >= lastProcCpu100ns_ ? static_cast<double>(procCpu - lastProcCpu100ns_) : 0.0;
         metrics_.processLoad = std::min(1.0, procDelta / (wall100ns * static_cast<double>(cpuCountForLoad_)));
         metrics_.hottestThreadLoad = hottest;
+        metrics_.otherLoad = -1;
+        if (lastSysTotal100ns_ && sysTotal > lastSysTotal100ns_ && sysIdle >= lastSysIdle100ns_) {
+            const double total = static_cast<double>(sysTotal - lastSysTotal100ns_);
+            const double others = total - static_cast<double>(sysIdle - lastSysIdle100ns_) - procDelta;
+            metrics_.otherLoad = std::min(1.0, std::max(0.0, others / total));
+        }
         metrics_.allowedCpus = CountCpus(procMaskNow);
         metrics_.systemCpus = CountCpus(sysMaskNow);
         metrics_.restrictedThreads = restricted;
@@ -690,6 +704,8 @@ void CpuTuner::Sample(uint64_t now, DWORD renderTid, DWORD selfTid) {
         }
     }
     lastProcCpu100ns_ = procCpu;
+    lastSysTotal100ns_ = sysTotal;
+    lastSysIdle100ns_ = sysIdle;
     lastSampleQpc_ = now;
     lastFullQpc_ = now;
     ++samples_;
