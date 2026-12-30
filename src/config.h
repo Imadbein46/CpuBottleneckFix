@@ -23,6 +23,8 @@ struct OverlayConfig {
     bool bottleneck = true;
     bool cpuFixState = true;
     bool syncInfo = true;
+    bool cpuMeter = true;   // share of the last 30 s limited by the CPU, GPU load, other programs
+    bool advice = true;     // one line: what to try
 };
 
 struct CpuFixConfig {
