@@ -12,6 +12,7 @@ void SnapshotModules();
 void LogNewModules(const char* why);
 // Caches and installed memory (read-only, a few lines in the log).
 void LogCacheAndMemory();
+bool IsMemoryBelowRated();
 // Measures memory latency on a separate short-lived thread and logs the result (about 1.5 s, temporary 64-256 MB).
 void StartMemoryLatencyMeasurement();
 }
