@@ -144,6 +144,13 @@ std::vector<DimmInfo> ParseSmbiosDimms(const uint8_t* t, size_t len) {
     return out;
 }
 
+bool MemoryBelowRated(const std::vector<DimmInfo>& dimms) {
+    for (const DimmInfo& d : dimms) {
+        if (d.populated && d.configuredMTs && d.speedMTs && d.configuredMTs < d.speedMTs) return true;
+    }
+    return false;
+}
+
 std::vector<std::string> SummarizeDimms(const std::vector<DimmInfo>& dimms) {
     std::vector<std::string> out;
     uint32_t totalMB = 0;
