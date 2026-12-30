@@ -21,8 +21,10 @@
 #include "fix_components.h"
 #include "bottleneck.h"
 #include "config.h"
+#include "cpu_meter.h"
 #include "cpu_tuner.h"
 #include "frame_clock.h"
+#include "gpu_load.h"
 #include "log.h"
 #include "overlay.h"
 #include "sources.h"
@@ -40,6 +42,11 @@ Config g_cfg;
 FrameClock* g_clock = nullptr;  // created once, intentionally never freed (hooks may still run)
 CpuTuner g_tuner;
 Overlay g_overlay;
+// worker thread only
+CpuMeter g_meter;
+GpuLoad g_gpu;
+double g_gpuBusy = -1;      // latest reading, -1 = unknown
+bool g_ramBelowRated = false;
 
 std::atomic<DWORD> g_renderTid{0};
 std::atomic<uint64_t> g_lastCountedQpc{0};  // when a measured Present last started
@@ -98,6 +105,10 @@ std::wstring Widen(const char* s) {
 
 const COLORREF kWhite = RGB(232, 232, 232), kGreen = RGB(110, 230, 110), kRed = RGB(240, 110, 110), kYellow = RGB(240, 210, 90), kGrey = RGB(150, 150, 150);
 
+Bound JudgeLimit(const FrameStats& s, const CpuTuner::Metrics& m) {
+    return ClassifyBottleneck(s, m.valid, m.hottestThreadLoad, g_gpuBusy, CpuSaturation(m.processLoad, m.otherLoad, m.allowedCpus, m.systemCpus));
+}
+
 std::vector<OverlayLine> BuildLines(bool statsOn, const std::wstring& toast, const std::vector<OverlayLine>& abLines) {
     std::vector<OverlayLine> lines;
     const OverlayConfig& o = g_cfg.overlay;
@@ -121,7 +132,11 @@ std::vector<OverlayLine> BuildLines(bool statsOn, const std::wstring& toast, con
             }
             if (o.latency) lines.push_back({Fmt(L"Latency: %.2f ms (max %.1f)", s.frameMsAvg, s.frameMsMax), kWhite});
             if (o.presentWait) lines.push_back({Fmt(L"Present wait: %.2f ms", s.presentMsAvg), kWhite});
-            if (o.cpuLoad && m.valid) lines.push_back({Fmt(L"CPU: %.0f%%  busiest thread: %.0f%%", m.processLoad * 100.0, m.hottestThreadLoad * 100.0), kWhite});
+            if (o.cpuLoad && m.valid) {
+                std::wstring t = Fmt(L"CPU: %.0f%%  busiest thread: %.0f%%", m.processLoad * 100.0, m.hottestThreadLoad * 100.0);
+                if (g_gpuBusy >= 0) t += Fmt(L"  GPU: %.0f%%", g_gpuBusy * 100.0);
+                lines.push_back({t, kWhite});
+            }
             if (o.busiestThread && m.valid && m.hottestThreadLoad >= 0.30 && !m.hottestLabel.empty())
                 lines.push_back({Fmt(L"  %ls  kernel %.0f%%", Widen(m.hottestLabel.c_str()).c_str(), m.hottestKernelShare * 100.0), kGrey});
             if (o.cpuLoad && m.valid && (m.allowedCpus < m.systemCpus || m.restrictedThreads > 0 || m.widenedThreads > 0)) {
@@ -131,12 +146,31 @@ std::vector<OverlayLine> BuildLines(bool statsOn, const std::wstring& toast, con
                 lines.push_back({t, m.allowedCpus < m.systemCpus ? kYellow : kGrey});
             }
             if (o.bottleneck) {
-                switch (ClassifyBottleneck(s, m.valid, m.hottestThreadLoad)) {
-                    case Bound::Cpu: lines.push_back({L"Limit: CPU (one thread maxed)", kRed}); break;
-                    case Bound::GpuOrVsync: lines.push_back({L"Limit: GPU or VSync", kYellow}); break;
+                switch (JudgeLimit(s, m)) {
+                    case Bound::Cpu: lines.push_back({L"Limit: CPU", kRed}); break;
+                    case Bound::GpuOrVsync:
+                        lines.push_back({g_gpuBusy >= 0 && g_gpuBusy < 0.85 ? L"Limit: VSync or frame cap" : L"Limit: GPU or VSync", kYellow});
+                        break;
                     case Bound::Neither: lines.push_back({L"Limit: neither (frame cap?)", kGreen}); break;
                     default: break;
                 }
+            }
+            const MeterReport r = g_meter.Report(NowMs());
+            if (o.cpuMeter) {
+                if (r.seconds < CpuMeter::kMinSamples) {
+                    lines.push_back({Fmt(L"CPU meter: measuring %d/%d", r.seconds, CpuMeter::kMinSamples), kGrey});
+                } else {
+                    lines.push_back({Fmt(L"CPU limit: %d%% of last %d s", r.cpuPercent, r.seconds), r.cpuPercent >= 50 ? kRed : (r.cpuPercent >= 20 ? kYellow : kGreen)});
+                }
+                // time outside Present is an upper bound for the CPU's work per frame
+                const double cpuMs = s.frameMsAvg - s.presentMsAvg;
+                if (JudgeLimit(s, m) != Bound::Cpu && s.presentMsAvg >= 0.1 * s.frameMsAvg && cpuMs > 0.1) lines.push_back({Fmt(L"CPU could do at least %.0f FPS", 1000.0 / cpuMs), kGrey});
+                if (m.valid && m.otherLoad >= 0.05) lines.push_back({Fmt(L"Other programs: %.0f%% CPU", m.otherLoad * 100.0), m.otherLoad >= 0.20 ? kYellow : kGrey});
+            }
+            if (o.advice) {
+                const std::string text = AdviceText(r, g_api.load(std::memory_order_relaxed));
+                if (!text.empty()) lines.push_back({Widen(text.c_str()), kYellow});
+                if (g_ramBelowRated && r.seconds >= CpuMeter::kMinSamples && r.cpuPercent >= 50) lines.push_back({L"Also: RAM below rated speed, check XMP/EXPO in BIOS", kYellow});
             }
             if (const char* api = g_api.load(std::memory_order_relaxed)) lines.push_back({Fmt(L"API: %ls", Widen(api).c_str()), kGrey});
             if (o.syncInfo) {
@@ -162,6 +196,21 @@ std::vector<OverlayLine> BuildLines(bool statsOn, const std::wstring& toast, con
     lines.insert(lines.end(), abLines.begin(), abLines.end());   // the A/B test status is shown even when the stats are hidden
     if (!toast.empty()) lines.push_back({toast, kYellow});
     return lines;
+}
+
+// Once per second: read the GPU, judge what limited this second and remember it.
+void FeedMeter(uint64_t nowMs) {
+    g_gpuBusy = g_gpu.Sample();
+    const FrameStats s = g_clock->Snapshot(Qpc());
+    const CpuTuner::Metrics m = g_tuner.GetMetrics();
+    MeterSample x;
+    if (s.valid && s.msSinceLastFrame < 1500.0 && m.valid) x.bound = JudgeLimit(s, m);
+    x.otherCpu = m.otherLoad;
+    x.processLoad = m.processLoad;
+    x.kernelShare = m.hottestKernelShare;
+    x.driverThread = IsGraphicsDriverThread(m.hottestLabel);
+    x.coresBlocked = !g_tuner.Enabled() && g_cfg.cpu.useAllCpus && m.allowedCpus < m.systemCpus;   // only if the fix would lift it
+    g_meter.Add(nowMs, x);
 }
 
 // ---------------------------------------------------------------- game window
@@ -411,7 +460,8 @@ DWORD WINAPI WorkerMain(LPVOID) {
     sources::SyncInfo lastSyncLogged;
     AbUi ab;
     bool keyAbDown = false, keySweepDown = false;
-    uint64_t nextAbSecond = 0;
+    uint64_t nextAbSecond = 0, nextMeter = 0;
+    Advice lastAdvice = Advice::Measuring;
 
     for (;;) {
         MsgWaitForMultipleObjects(0, nullptr, FALSE, 16, QS_ALLINPUT);
@@ -497,6 +547,17 @@ DWORD WINAPI WorkerMain(LPVOID) {
         // while the A/B test runs the tuner must sample regularly, otherwise tuning could land late in an ON block
         g_tuner.Tick(stableRender, GetCurrentThreadId(), overlayOn || g_cfg.log || ab.running());
 
+        if ((overlayOn || g_cfg.log) && now >= nextMeter) {
+            nextMeter = now + 1000;
+            FeedMeter(now);
+            const MeterReport r = g_meter.Report(now);
+            if (r.advice != lastAdvice && r.advice != Advice::Measuring) {
+                lastAdvice = r.advice;
+                log::Write("meter: CPU-limited %d%%, GPU/vsync-limited %d%% of %d s, other programs %d%% | %s", r.cpuPercent, r.gpuPercent, r.seconds, r.otherPercent,
+                           AdviceText(r, g_api.load(std::memory_order_relaxed)).c_str());
+            }
+        }
+
         if (g_cfg.log && now >= nextDiag) {  // diagnostics, written to the log file only, checked 4x per second
             nextDiag = now + 250;
             const FrameStats fs = g_clock->Snapshot(Qpc());
@@ -525,9 +586,9 @@ DWORD WINAPI WorkerMain(LPVOID) {
                     log::Write("stats: no frames for %.0f s (paused, minimised or loading) | %s", fs.msSinceLastFrame / 1000.0, why);
                 } else {
                     const char* api = g_api.load(std::memory_order_relaxed);
-                    log::Write("stats: %.1f fps, frame %.2f ms (max %.1f), 1%% low %.1f fps, present wait %.2f ms, cpu %.0f%%, busiest thread %.0f%%, tuned %d, api %s",
+                    log::Write("stats: %.1f fps, frame %.2f ms (max %.1f), 1%% low %.1f fps, present wait %.2f ms, cpu %.0f%%, busiest thread %.0f%%, tuned %d, api %s, gpu %.0f%%, other programs %.0f%% (-100 = unknown)",
                                fs.fps, fs.frameMsAvg, fs.frameMsMax, fs.low1pctFps, fs.presentMsAvg, m.processLoad * 100.0, m.hottestThreadLoad * 100.0,
-                               m.tunedThreads, api ? api : "?");
+                               m.tunedThreads, api ? api : "?", g_gpuBusy * 100.0, m.otherLoad * 100.0);
                 }
             }
 
@@ -614,6 +675,7 @@ void Init() {
     }
 
     g_tuner.Init(g_cfg.cpu);
+    if (g_cfg.overlay.advice) g_ramBelowRated = IsMemoryBelowRated();
     if (!sources::Init()) log::Write("frame sources unavailable: FPS display disabled, CPU fix still works");
 
     HANDLE worker = CreateThread(nullptr, 0, &WorkerMain, nullptr, 0, nullptr);
