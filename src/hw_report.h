@@ -39,6 +39,7 @@ struct DimmInfo {
 std::vector<DimmInfo> ParseSmbiosDimms(const uint8_t* table, size_t length);
 const char* MemoryTypeName(uint8_t code);
 std::vector<std::string> SummarizeDimms(const std::vector<DimmInfo>& dimms);
+bool MemoryBelowRated(const std::vector<DimmInfo>& dimms);   // a module runs slower than it is rated for
 
 // ---------------------------------------------------------------- memory latency
 struct LatencyPoint {
