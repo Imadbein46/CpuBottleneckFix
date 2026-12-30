@@ -249,6 +249,8 @@ DWORD WINAPI LatencyThread(LPVOID) {
 
 }  // namespace
 
+bool IsMemoryBelowRated() { return MemoryBelowRated(ReadDimms()); }
+
 void LogCacheAndMemory() {
     for (const std::string& line : SummarizeCaches(CollectCaches())) log::Write("system: %s", line.c_str());
     for (const std::string& line : SummarizeDimms(ReadDimms())) log::Write("system: %s", line.c_str());
