@@ -48,7 +48,14 @@ int main(int argc, char** argv) {
         if (mode[0] == 'g') SwapBuffers(dc);
         else dev->Present(nullptr, nullptr, nullptr, nullptr);
         ++frames;
-        Sleep(8);
+        if (argc > 3) {   // any third argument: busy-wait instead of sleeping, to act like a CPU-bound game
+            LARGE_INTEGER f, a, b;
+            QueryPerformanceFrequency(&f);
+            QueryPerformanceCounter(&a);
+            do QueryPerformanceCounter(&b); while ((b.QuadPart - a.QuadPart) * 1000 < f.QuadPart * 8);
+        } else {
+            Sleep(8);
+        }
     }
     std::printf("harness presented %ld frames\n", frames);
     return 0;
